@@ -21,6 +21,7 @@
 > [!NOTE]
 > Unofficial, not affiliated with Microsoft. It uses the same web APIs as the Teams web app, which can change at any time.
 
+intel Mac version will be availanle until aug 2027 ( github actions)
 ## Install
 
 ```sh
