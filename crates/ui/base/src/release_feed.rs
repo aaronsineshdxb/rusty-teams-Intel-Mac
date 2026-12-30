@@ -37,7 +37,7 @@ fn asset_suffix_for(os: &str, arch: &str) -> &'static str {
         ("windows", _) => "-windows-amd64.exe",
         ("linux", "aarch64") => "-linux-arm64",
         ("linux", _) => "-linux-amd64",
-        ("macos", "aarch64") => "-macos-arm64.zip",
+        ("macos", "x86_64") => "-macos-x86_64.zip",
         _ => "-unsupported",
     }
 }
@@ -54,9 +54,9 @@ const ASSET_SUFFIX: &str = "-linux-arm64";
 const ASSET_SUFFIX: &str = "-linux-amd64";
 #[cfg(target_os = "linux")]
 const EXECUTABLE_MAGIC: &[u8] = b"\x7fELF";
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const ASSET_SUFFIX: &str = "-macos-arm64.zip";
-#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const ASSET_SUFFIX: &str = "-macos-x86_64.zip";
+#[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
 const ASSET_SUFFIX: &str = "-unsupported";
 #[cfg(target_os = "macos")]
 const EXECUTABLE_MAGIC: &[u8] = b"PK\x03\x04";
@@ -1115,16 +1115,17 @@ mod tests {
     }
 
     #[test]
-    fn arm_and_amd64_look_for_different_files() {
+    fn supported_architectures_look_for_their_release_assets() {
         for (os, arch, asset) in [
             ("windows", "aarch64", "rusty-teams-0.5.0-windows-arm64.exe"),
             ("windows", "x86_64", "rusty-teams-0.5.0-windows-amd64.exe"),
             ("linux", "aarch64", "rusty-teams-0.5.0-linux-arm64"),
             ("linux", "x86_64", "rusty-teams-0.5.0-linux-amd64"),
-            ("macos", "aarch64", "rusty-teams-0.5.0-macos-arm64.zip"),
+            ("macos", "x86_64", "rusty-teams-0.5.0-macos-x86_64.zip"),
         ] {
             assert!(asset.ends_with(asset_suffix_for(os, arch)), "{asset}");
         }
+        assert_eq!(asset_suffix_for("macos", "aarch64"), "-unsupported");
     }
 
     #[test]

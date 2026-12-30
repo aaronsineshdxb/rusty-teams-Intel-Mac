@@ -2,7 +2,7 @@ cask "rusty-teams" do
   version "0.13.0"
   sha256 "a6ea2a4a6b7982e9c8fd02822bc5d459f0fbdaae45851cda2c5e305abca46a31"
 
-  url "https://github.com/danieldaeschle/rusty-teams/releases/download/v#{version}/rusty-teams-#{version}-macos-arm64.zip"
+  url "https://github.com/danieldaeschle/rusty-teams/releases/download/v#{version}/rusty-teams-#{version}-macos-x86_64.zip"
   name "Rusty Teams"
   desc "Native Microsoft Teams chat client"
   homepage "https://rusty-teams.app/"
@@ -12,7 +12,7 @@ cask "rusty-teams" do
     strategy :github_latest
   end
 
-  depends_on arch: :arm64
+  depends_on arch: :intel
   depends_on macos: :sonoma
 
   app "Rusty Teams.app"
