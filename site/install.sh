@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs Rusty Teams from its GitHub releases on Linux (x86_64 and ARM64) and macOS (Apple silicon).
+# Installs Rusty Teams from its GitHub releases on Linux (x86_64 and ARM64) and Intel Macs.
 #
 #   curl -fsSL https://rusty-teams.app/install.sh | sh
 #   curl -fsSL https://rusty-teams.app/install.sh | sh -s -- --nightly
@@ -353,14 +353,17 @@ install_linux() {
   install_linux_binary "$work/${url##*/}"
 }
 
-# Also true in a terminal running under Rosetta, where uname says x86_64.
 is_apple_silicon() {
   [ "$(uname -m)" = "arm64" ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]
 }
 
+is_intel_mac() {
+  [ "$(uname -m)" = "x86_64" ] && ! is_apple_silicon
+}
+
 install_macos() {
-  is_apple_silicon || fail "Rusty Teams has macOS builds for Apple silicon only"
-  url="$(pick_asset "-macos-arm64.zip" "$urls")" || fail "found no macOS download with a SHA256SUMS; releases before 0.11.0 have none"
+  is_intel_mac || fail "Rusty Teams has macOS builds for Intel Macs only"
+  url="$(pick_asset "-macos-x86_64.zip" "$urls")" || fail "found no macOS download with a SHA256SUMS; releases before 0.11.0 have none"
   download_verified "$url"
   ditto -x -k "$work/${url##*/}" "$work/app"
   app="$(find "$work/app" -maxdepth 1 -name '*.app' | head -n 1)"
