@@ -5,7 +5,7 @@ use gpui_kit::Image;
 use serde::{Deserialize, Serialize};
 use teams_core::{
     AnnouncementBanner, Draft, FileKind, FileReference, HostedImage, LinkPreview, MentionInput,
-    MessageExtras, OBJECT_MARK, ShareRole, UploadedFile,
+    MessageExtras, OBJECT_MARK, OutgoingCard, ShareRole, UploadedFile,
 };
 
 use store::MessageImportance;
@@ -57,6 +57,27 @@ pub struct EditPreview {
     pub scheduled: Option<DateTime<Utc>>,
     /// The edit shows the subject field of a channel post and saves its value.
     pub post: bool,
+    pub kept: KeptAttachments,
+}
+
+/// What a sent message has beside its text when it is edited.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeptAttachments {
+    /// The URLs of the pictures that went into the text. One that is gone from there is removed.
+    pub placed: Vec<String>,
+    pub files: bool,
+    /// The ids of its files that the box shows as chips.
+    pub shown_files: Vec<String>,
+    /// Those of them that the user took out.
+    pub removed_files: Vec<String>,
+}
+
+impl KeptAttachments {
+    /// Whether the message still has a file of its own, so that it needs no text.
+    pub fn keeps_files(&self) -> bool {
+        self.files
+            && (self.shown_files.is_empty() || self.removed_files.len() < self.shown_files.len())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +95,12 @@ pub struct Outgoing {
     pub banner: Option<AnnouncementBanner>,
     /// A reply in a thread that goes to the chat as well.
     pub share_in_main: bool,
+    /// Only the author and the moderators answer the post.
+    pub limit_replies: bool,
+    /// A new post goes to these channels as well.
+    pub cross_post_channels: Vec<String>,
+    /// What apps made for the message.
+    pub cards: Vec<OutgoingCard>,
 }
 
 /// Teams shows a code block's language and Copy button only when a marker paragraph links to it.
@@ -130,6 +157,9 @@ impl Outgoing {
             importance: MessageImportance::default(),
             banner: None,
             share_in_main: false,
+            limit_replies: false,
+            cross_post_channels: Vec::new(),
+            cards: Vec::new(),
         }
     }
 
@@ -152,9 +182,9 @@ impl Outgoing {
                 Some(OutgoingImage::Inline(inline)) => {
                     uploaded += 1;
                     let alt = inline.alt.as_deref().map(teams_core::escape_html);
-                    let alt = alt.map(|alt| format!("alt=\"{alt}\" ")).unwrap_or_default();
+                    let alt = alt.map(|alt| format!(" alt=\"{alt}\"")).unwrap_or_default();
                     html.push_str(&format!(
-                        "<img {alt}src=\"../hostedContents/{uploaded}/$value\">"
+                        "<img src=\"../hostedContents/{uploaded}/$value\"{alt}>"
                     ));
                 }
                 Some(OutgoingImage::Remote(remote)) => html.push_str(&remote.html()),
@@ -172,7 +202,7 @@ impl Outgoing {
     }
 
     pub fn has_attachments(&self) -> bool {
-        !self.images.is_empty() || !self.files.is_empty()
+        !self.images.is_empty() || !self.files.is_empty() || !self.cards.is_empty()
     }
 
     pub fn extras(&self) -> MessageExtras {
@@ -194,10 +224,30 @@ impl Outgoing {
                 .files
                 .iter()
                 .map(|file| file.reference.clone())
+                .filter(|file| {
+                    !(self.edit.as_ref())
+                        .is_some_and(|edit| edit.kept.shown_files.contains(&file.attachment_id))
+                })
                 .collect(),
+            removed_files: (self.edit.as_ref())
+                .map(|edit| edit.kept.removed_files.clone())
+                .unwrap_or_default(),
             new_file_count: 0,
+            placed_pictures: (self.edit.as_ref())
+                .map(|edit| {
+                    // The local copy has an added GIF before Teams does.
+                    let linked = self.images.iter().filter_map(|image| match image {
+                        OutgoingImage::Remote(remote) => Some(remote.url.clone()),
+                        OutgoingImage::Inline(_) => None,
+                    });
+                    edit.kept.placed.iter().cloned().chain(linked).collect()
+                })
+                .unwrap_or_default(),
             links_json: self.link_preview.as_ref().map(LinkPreview::links_json),
+            cards: self.cards.clone(),
             share_in_main: self.share_in_main,
+            limit_replies: self.limit_replies,
+            cross_post_channels: self.cross_post_channels.clone(),
             client_message_id: None,
         }
     }
@@ -242,6 +292,9 @@ mod tests {
             importance: MessageImportance::Normal,
             banner: None,
             share_in_main: false,
+            limit_replies: false,
+            cross_post_channels: Vec::new(),
+            cards: Vec::new(),
         }
     }
 

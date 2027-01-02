@@ -28,6 +28,7 @@ const HOLD_COMMAND: &str = "hold";
 const RESUME_COMMAND: &str = "resume";
 const OPEN_LINK_COMMAND: &str = "open-link ";
 const OPEN_CONVERSATION_COMMAND: &str = "open-conversation ";
+const OPEN_ACTIVITY_COMMAND: &str = "open-activity";
 const OPEN_CHAT_COMMAND: &str = "open-chat ";
 const OPEN_CHANNEL_COMMAND: &str = "open-channel ";
 /// How long a message link or a forwarded chat waits to sync before it is dropped.
@@ -88,6 +89,7 @@ impl RemoteCommand {
             ) => {
                 format!("{OPEN_CONVERSATION_COMMAND}{id}")
             }
+            RemoteCommand::Open(OpenTarget::Activity) => OPEN_ACTIVITY_COMMAND.to_owned(),
             RemoteCommand::ShowAccount(name) => format!("{SHOW_ACCOUNT_COMMAND}{name}"),
             RemoteCommand::Open(OpenTarget::Chat(index)) => format!("{OPEN_CHAT_COMMAND}{index}"),
             RemoteCommand::Open(OpenTarget::Channel(index)) => {
@@ -110,6 +112,7 @@ impl RemoteCommand {
             ECHO_COMMAND => return Some(RemoteCommand::EchoCall),
             HOLD_COMMAND => return Some(RemoteCommand::Hold(true)),
             RESUME_COMMAND => return Some(RemoteCommand::Hold(false)),
+            OPEN_ACTIVITY_COMMAND => return Some(RemoteCommand::Open(OpenTarget::Activity)),
             _ => {}
         }
         if let Some(name) = text.strip_prefix(INPUT_COMMAND).map(str::trim) {
@@ -261,10 +264,10 @@ impl AppState {
             self.show_conversation(selection, cx);
             return true;
         }
-        if teams_core::opened_meeting_link(link).is_none() {
+        let Some(link) = teams_core::opened_meeting_link(link) else {
             return false;
-        }
-        self.join_meeting_link(link, cx);
+        };
+        self.join_meeting_link(&link, cx);
         true
     }
 
@@ -546,6 +549,39 @@ mod tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn a_clicked_app_meeting_link_joins_its_normalized_web_url(cx: &mut gpui_kit::TestAppContext) {
+        use crate::app_state::{AppState, Mode};
+        use gpui_kit::AppContext as _;
+
+        cx.update(gpui_kit::init);
+        for link in ["web+msteams:/meet/123?p=abc", "msteams:/meet/123?p=abc"] {
+            let store = std::sync::Arc::new(store::Store::open_in_memory().unwrap());
+            let app = cx.update(|cx| {
+                cx.new(|_| {
+                    AppState::new(
+                        store,
+                        Mode {
+                            demo: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+            });
+            cx.update(|cx| {
+                app.update(cx, |state, cx| {
+                    assert!(state.open_clicked_link(link, cx));
+                    let pending = state.prejoin.as_ref().expect("prejoin");
+                    assert_eq!(
+                        pending.join.join_url.as_deref(),
+                        Some("https://teams.microsoft.com/meet/123?p=abc")
+                    );
+                    assert!(state.notice.is_none());
+                })
+            });
+        }
+    }
+
     /// A link that is still looked up then opens nothing.
     #[gpui_kit::test]
     fn the_place_changes_with_every_way_to_go_somewhere_else(cx: &mut gpui_kit::TestAppContext) {
@@ -653,6 +689,7 @@ mod tests {
                     member: false,
                 },
             ],
+            ..Default::default()
         }
     }
 

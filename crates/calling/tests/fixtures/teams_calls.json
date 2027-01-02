@@ -1,6 +1,30 @@
 {
   "about": "What the public Teams web script (teams.microsoft.com, 2026-12-24) sends to the call service. The addresses come from the service, `link` is their name in its answers. The words in <> are explained in crates/chatsvc/tests/fixtures/teams_requests.json. No data of a real account.",
   "requests": {
+    "set interpreters": {
+      "source": "data-resolvers-meeting-options: `optionInterpretation` is written as name, type, currentValue and interpreters with upn, mri, objectId, source and target. Not captured from a real request.",
+      "method": "POST",
+      "link": "meeting options",
+      "body": {
+        "options": [
+          {
+            "name": "Interpretation",
+            "type": "Interpretation",
+            "isRecommended": null,
+            "currentValue": "<boolean>",
+            "interpreters": [
+              {
+                "upn": "<string>",
+                "mri": "<string>",
+                "objectId": "<string>",
+                "source": "<string>",
+                "target": "<string>"
+              }
+            ]
+          }
+        ]
+      }
+    },
     "choose co-organizers": {
       "source": "data-resolvers-meeting-options: `optionPerson` of type PeopleSelection is written as name, type, selectedPeople and maxPeopleSelectionAllowed. Not captured from a real request.",
       "method": "POST",
@@ -71,6 +95,34 @@
         ]
       }
     },
+    "together mode for everyone": {
+      "source": "calling-pluginless `requestName` PUBLISH_STATE",
+      "method": "POST",
+      "link": "publishState",
+      "body": {
+        "from": {
+          "id": "<string>",
+          "displayName": "<string>",
+          "endpointId": "<string>",
+          "participantId": "<string>",
+          "languageId": "<string>"
+        },
+        "publishedState": {
+          "content": {
+            "pinningUserMri": "<string>"
+          },
+          "level": "user",
+          "stateType": "togetherMode",
+          "sequenceNumber": "<number>"
+        },
+        "scope": "specified",
+        "to": [
+          {
+            "id": "<string>"
+          }
+        ]
+      }
+    },
     "spotlight yourself": {
       "source": "calling-pluginless `requestName` PUBLISH_STATE",
       "method": "POST",
@@ -127,6 +179,23 @@
         "stateType": "raiseHands"
       }
     },
+    "stop together mode for everyone": {
+      "source": "calling-pluginless `requestName` REMOVE_STATE",
+      "method": "POST",
+      "link": "removeState",
+      "body": {
+        "from": {
+          "id": "<string>",
+          "displayName": "<string>",
+          "endpointId": "<string>",
+          "participantId": "<string>",
+          "languageId": "<string>"
+        },
+        "sequenceNumber": "<number>",
+        "scope": "all",
+        "stateType": "togetherMode"
+      }
+    },
     "mute somebody": {
       "source": "calling-pluginless `requestName` of `muteUnmute`",
       "method": "POST",
@@ -148,6 +217,35 @@
         "mediaTypes": [
           "audio"
         ]
+      }
+    },
+    "change the own name in a meeting": {
+      "source": "teams-modular-packages `rename` of the self participant, calling-pluginless `UpdateParticipantsProperties`",
+      "method": "POST",
+      "link": "updateParticipantProperties",
+      "body": {
+        "from": {
+          "id": "<string>",
+          "endpointId": "<string>",
+          "participantId": "<string>"
+        },
+        "to": [
+          {
+            "id": "<string>",
+            "propertyBag": {
+              "displayNameOverride": {
+                "sequenceNumber": 1,
+                "value": {
+                  "displayNameOverrideValue": "<string>"
+                }
+              }
+            }
+          }
+        ],
+        "links": {
+          "updateParticipantPropertiesStatus": "<string>"
+        },
+        "operationId": "<string>"
       }
     },
     "join shared content": {
@@ -190,6 +288,77 @@
         "links": {
           "sessionUpdate": "<string>",
           "sessionEnd": "<string>"
+        }
+      }
+    },
+    "share a whiteboard": {
+      "source": "calling-pluginless `ADD_CONTENT_SHARING_MODALITY`, identifier from `stringifySharingContent`; the page of an app goes the same way, `platform-app-rail` `share-extensible-app-button`",
+      "method": "POST",
+      "link": "addModality",
+      "body": {
+        "participants": {
+          "from": {
+            "id": "<string>",
+            "displayName": "<string>",
+            "endpointId": "<string>",
+            "participantId": "<string>",
+            "languageId": "<string>"
+          },
+          "to": "<array>"
+        },
+        "contentSharing": {
+          "identifier": "<string>",
+          "subject": "<null>",
+          "sessionState": "<null>",
+          "sequenceNumber": 1,
+          "links": {
+            "sessionUpdate": "<string>",
+            "sessionEnd": "<string>"
+          }
+        },
+        "links": {
+          "addModalitySuccess": "<string>",
+          "addModalityFailure": "<string>"
+        }
+      }
+    },
+    "tell the address of the shared whiteboard": {
+      "source": "calling-pluginless `UPDATE_SESSION_STATE_CONTENT_SHARING`, state from `sendSessionUpdate` of the whiteboard session",
+      "method": "POST",
+      "link": "updateSessionState of the session",
+      "body": {
+        "operationId": "<string>",
+        "sessionUpdateSequenceNumber": 1,
+        "sessionState": "<string>",
+        "participants": {
+          "from": {
+            "id": "<string>",
+            "displayName": "<string>",
+            "endpointId": "<string>",
+            "participantId": "<string>",
+            "languageId": "<string>"
+          }
+        }
+      }
+    },
+    "stop sharing a whiteboard": {
+      "source": "calling-pluginless `DELETE_CONTENT_SHARING`",
+      "method": "DELETE",
+      "link": "contentSharingController of the session",
+      "body": {
+        "contentSharingTransactionEnd": {
+          "code": 0,
+          "subCode": 0,
+          "phrase": "CallEndReasonLocalUserInitiated"
+        },
+        "participants": {
+          "from": {
+            "id": "<string>",
+            "displayName": "<string>",
+            "endpointId": "<string>",
+            "participantId": "<string>",
+            "languageId": "<string>"
+          }
         }
       }
     },
@@ -368,6 +537,47 @@
         "operationId": "<string>"
       }
     },
+    "listen to an interpreter": {
+      "source": "calling-pluginless `joinMeetingGroupAsync`, preferences from `joinLanguageGroup`",
+      "method": "POST",
+      "link": "joinMeetingGroup",
+      "body": {
+        "from": {
+          "id": "<string>",
+          "displayName": "<string>",
+          "endpointId": "<string>",
+          "participantId": "<string>",
+          "languageId": "<string>"
+        },
+        "meetingGroup": "<string>",
+        "groupPreferences": {
+          "muteDefaultAudio": false
+        },
+        "links": {
+          "joinMeetingGroupStatus": "<string>"
+        },
+        "operationId": "<string>"
+      }
+    },
+    "go back to the original sound": {
+      "source": "calling-pluginless `leaveMeetingGroupAsync`",
+      "method": "POST",
+      "link": "leaveMeetingGroup",
+      "body": {
+        "from": {
+          "id": "<string>",
+          "displayName": "<string>",
+          "endpointId": "<string>",
+          "participantId": "<string>",
+          "languageId": "<string>"
+        },
+        "meetingGroup": "<string>",
+        "links": {
+          "leaveMeetingGroupStatus": "<string>"
+        },
+        "operationId": "<string>"
+      }
+    },
     "merge two calls": {
       "source": "calling-pluginless `mergeParticipants`, replacement type per participant",
       "method": "POST",
@@ -399,6 +609,53 @@
         "groupChat": {
           "threadId": "<string>",
           "messageId": null
+        },
+        "links": {
+          "addParticipantSuccess": "<string>",
+          "addParticipantFailure": "<string>"
+        }
+      }
+    },
+    "invite a room close by": {
+      "source": "calling-pluginless `addRoomParticipant`, room found over Bluetooth (`proximitySource` 1), `deviceType` is the own device",
+      "method": "POST",
+      "link": "addParticipantAndModality",
+      "body": {
+        "disableUnmute": false,
+        "participants": {
+          "from": {
+            "id": "<string>",
+            "displayName": "<string>",
+            "endpointId": "<string>",
+            "participantId": "<string>",
+            "languageId": "<string>"
+          },
+          "to": [
+            {
+              "id": "<string>",
+              "displayName": "<string>",
+              "participantId": "<string>"
+            }
+          ]
+        },
+        "participantInvitationData": {
+          "invitationData": {
+            "meetingInfo": {
+              "organizerId": "<string>",
+              "tenantId": "<string>"
+            },
+            "proximitySource": 1,
+            "deviceType": "computer",
+            "autoAcceptAuthorization": {
+              "token": "<number>"
+            }
+          }
+        },
+        "replacementDetails": null,
+        "groupContext": null,
+        "groupChat": {
+          "threadId": "<string>",
+          "messageId": "0"
         },
         "links": {
           "addParticipantSuccess": "<string>",
@@ -508,6 +765,80 @@
           "allowJoinBackToMainMeeting": "<string>",
           "allowMoveParticipantsAutomatically": "<string>"
         }
+      }
+    },
+    "choose who manages the breakout rooms": {
+      "source": "`updateBreakoutRoomSettings` of the breakout room service in 669515, the person as `Md` writes it in 85707",
+      "body": {
+        "allowUsersToSelectBreakoutRoom": false,
+        "roomDuration": "<string>",
+        "extensionData": {
+          "allowJoinBackToMainMeeting": "<string>",
+          "allowMoveParticipantsAutomatically": "<string>"
+        },
+        "managers": [
+          {
+            "upn": "<string>",
+            "mri": "<string>",
+            "objectId": "<string>"
+          }
+        ]
+      }
+    },
+    "start the meeting from the green room": {
+      "source": "calling-shell `updateMeetingLiveStateAsync`, `meetingGoLive` in 85707",
+      "method": "POST",
+      "link": "updateMeetingLiveState",
+      "body": {
+        "from": {
+          "id": "<string>",
+          "displayName": "<string>",
+          "endpointId": "<string>",
+          "participantId": "<string>",
+          "languageId": "<string>"
+        },
+        "meetingLiveState": {
+          "phase": "live",
+          "sequenceNumber": 3
+        },
+        "links": {
+          "updateMeetingLiveStateStatus": "<string>"
+        },
+        "operationId": "<string>"
+      }
+    },
+    "take control of the breakout rooms": {
+      "source": "`takeControlToManageBreakoutRooms` in 85707, state type `ManageBreakoutRooms` in 412089, sent as the other calling-pluginless PUBLISH_STATE requests",
+      "method": "POST",
+      "link": "publishState",
+      "body": {
+        "from": {
+          "id": "<string>",
+          "displayName": "<string>",
+          "endpointId": "<string>",
+          "participantId": "<string>",
+          "languageId": "<string>"
+        },
+        "publishedState": {
+          "content": "{}",
+          "level": "endpoint",
+          "stateType": "manageBreakoutRooms",
+          "sequenceNumber": "<number>"
+        }
+      }
+    },
+    "turn the green room on or off in meeting options": {
+      "source": "Teams web script data-resolvers-browser-virtual-events.js (enableGreenRoom is StagingRoomEnabled, a boolean option); the request is the one of every other boolean option; not tried on a real account",
+      "method": "POST",
+      "body": {
+        "options": [
+          {
+            "name": "StagingRoomEnabled",
+            "type": "Boolean",
+            "currentValue": "<boolean>",
+            "isRecommended": null
+          }
+        ]
       }
     },
     "toggle Facilitator in meeting options": {

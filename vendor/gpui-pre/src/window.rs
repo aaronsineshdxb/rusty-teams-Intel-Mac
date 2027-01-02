@@ -70,8 +70,11 @@ mod prompts;
 pub use a11y::A11ySubtreeBuilder;
 
 use self::a11y::A11y;
+pub(crate) use self::a11y::A11yScrollPosition;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
+use self::a11y::{A11yScrollArea, NodePlace};
+
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
@@ -1193,6 +1196,7 @@ pub struct Window {
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     scroll_viewport_stack: Vec<Bounds<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+    pub(crate) focused_bounds: Option<(FocusId, Bounds<Pixels>)>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
@@ -1231,6 +1235,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    key_is_held: bool,
     touch_gestures: TouchGestureRecognizer,
     pub(crate) wheel_glides: WheelGlides,
     touch_prediction_enabled: bool,
@@ -2108,6 +2113,7 @@ impl Window {
             scroll_viewport_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            focused_bounds: None,
             last_text_input_configuration: None,
             focused_text_input_active: false,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -2139,6 +2145,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            key_is_held: false,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -2411,6 +2418,13 @@ impl Window {
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
             self.focus(&handle, cx)
         }
+    }
+
+    /// Where the element with the focus was drawn in the last frame. `None` when that frame was
+    /// drawn before the focus moved there, or took the element from a cached view.
+    pub fn focused_bounds(&self) -> Option<Bounds<Pixels>> {
+        let (drawn, bounds) = self.focused_bounds?;
+        (self.focus == Some(drawn)).then_some(bounds)
     }
 
     /// Move focus to previous tab stop.
@@ -3322,8 +3336,26 @@ impl Window {
         self.last_input_modality == InputModality::Keyboard
     }
 
+    /// Whether the last key event was the repeat of a key that is held. An action has no other
+    /// way to know that its key did not go down just now.
+    pub fn key_is_held(&self) -> bool {
+        self.key_is_held
+    }
+
     pub(crate) fn last_input_was_touch(&self) -> bool {
         self.last_input_modality == InputModality::Touch
+    }
+
+    /// Sends mouse events for a key. The pointer stays where it is, and nothing counts as hovered.
+    pub fn send_mouse_events_for_a_key(&mut self, send: impl FnOnce(&mut Self)) {
+        let pointer = self.mouse_position;
+        let modality = self.last_input_modality;
+        let modifiers = self.modifiers;
+        send(self);
+        self.mouse_position = pointer;
+        self.last_input_modality = modality;
+        self.modifiers = modifiers;
+        self.refresh();
     }
 
     /// The current state of the keyboard's capslock
@@ -3354,6 +3386,7 @@ impl Window {
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
+        self.focused_bounds = None;
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -5566,6 +5599,7 @@ impl Window {
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
+        self.key_is_held = matches!(&event, PlatformInput::KeyDown(key) if key.is_held);
         if self.last_input_modality != old_modality {
             self.refresh();
         }
@@ -6980,7 +7014,8 @@ impl Window {
         self.a11y.activate_for_test();
     }
 
-    /// Does what a screen reader's request does, on the only node whose label starts with `label`.
+    /// Does what a screen reader's request does, on the only node with this label, or
+    /// else the only one whose label starts with it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn request_a11y_action_for_test(
         &mut self,
@@ -7030,12 +7065,117 @@ impl Window {
         }
     }
 
-    /// Clicks the middle of the node.
+    pub(crate) fn a11y_node_drawn(&mut self, node_id: accesskit::NodeId, bounds: Bounds<Pixels>) {
+        let place = NodePlace {
+            bounds,
+            visible: bounds.intersect(&self.content_mask().bounds),
+            scroll_area: self.a11y.scroll_area.clone(),
+            last_hitbox: None,
+        };
+        self.a11y.node_places.insert(node_id, place);
+    }
+
+    pub(crate) fn a11y_node_done(&mut self, node_id: accesskit::NodeId) {
+        let last_hitbox = self.next_frame.hitboxes.last().map(|hitbox| hitbox.id);
+        if let Some(place) = self.a11y.node_places.get_mut(&node_id) {
+            place.last_hitbox = last_hitbox;
+        }
+    }
+
+    /// Prepaints elements inside an area that scrolls, so a request can bring them into view.
+    pub(crate) fn with_a11y_scroll_area<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        position: impl FnOnce() -> Option<A11yScrollPosition>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(position) = self.a11y.is_active().then(position).flatten() else {
+            return f(self);
+        };
+        let around = self.a11y.scroll_area.take();
+        let clipped = bounds.intersect(&self.content_mask().bounds);
+        self.a11y.scroll_area = Some(Rc::new(A11yScrollArea {
+            bounds,
+            shown: if clipped.is_empty() { bounds } else { clipped },
+            position,
+            around: around.clone(),
+        }));
+        let result = f(self);
+        self.a11y.scroll_area = around;
+        result
+    }
+
+    /// Where a click reaches the node. One that is out of view or covered is scrolled to the
+    /// middle first, by one area around it after the other.
+    fn a11y_click_position(
+        &mut self,
+        node_id: accesskit::NodeId,
+        cx: &mut App,
+    ) -> Option<Point<Pixels>> {
+        for depth in 0.. {
+            let place = self.a11y.node_places.get(&node_id)?;
+            let position = place
+                .click_position()
+                .filter(|position| !self.is_covered(place.last_hitbox, *position));
+            if position.is_some() && place.shows_its_middle() {
+                return position;
+            }
+            let Some(area) = place.scroll_areas().nth(depth).cloned() else {
+                return position;
+            };
+            if self.is_behind_something(place) {
+                return None;
+            }
+            if !self.hides_middle(&area, place) {
+                continue;
+            }
+            area.center(place.bounds, self, cx);
+            self.refresh();
+            self.draw(cx).clear(cx);
+        }
+        None
+    }
+
+    /// Whether the node's middle is outside the area, or under something that takes the mouse.
+    fn hides_middle(&self, area: &A11yScrollArea, place: &NodePlace) -> bool {
+        let middle = place.bounds.center();
+        !area.shown.contains(&middle) || self.is_covered(place.last_hitbox, middle)
+    }
+
+    /// Whether something lies over all that scrolls, such as a dialog. No scrolling helps then.
+    fn is_behind_something(&self, place: &NodePlace) -> bool {
+        place.scroll_areas().last().is_some_and(|area| {
+            self.mouse_blockers_after(place.last_hitbox)
+                .any(|blocked| blocked.intersect(&area.shown) == area.shown)
+        })
+    }
+
+    /// Whether something drawn after `last_hitbox` takes the mouse there.
+    fn is_covered(&self, last_hitbox: Option<HitboxId>, position: Point<Pixels>) -> bool {
+        self.mouse_blockers_after(last_hitbox)
+            .any(|blocked| blocked.contains(&position))
+    }
+
+    fn mouse_blockers_after(
+        &self,
+        last_hitbox: Option<HitboxId>,
+    ) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
+        let hitboxes = &self.rendered_frame.hitboxes;
+        let last = hitboxes
+            .iter()
+            .rposition(|hitbox| Some(hitbox.id) == last_hitbox);
+        hitboxes[last.map_or(hitboxes.len(), |last| last + 1)..]
+            .iter()
+            .filter(|hitbox| hitbox.behavior != HitboxBehavior::Normal)
+            .map(|hitbox| hitbox.bounds.intersect(&hitbox.content_mask.bounds))
+    }
+
+    /// Clicks the node, and never what is drawn in its place.
     fn click_a11y_node(&mut self, node_id: accesskit::NodeId, cx: &mut App) {
-        let Some(bounds) = self.a11y.node_bounds.get(&node_id).copied() else {
+        let Some(center) = self.a11y_click_position(node_id, cx) else {
+            log::debug!("a11y: nothing of {node_id:?} can be seen, so it is not clicked");
             return;
         };
-        let center = bounds.center();
         let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
             button: MouseButton::Left,
             position: center,
@@ -7066,9 +7206,11 @@ impl Window {
                     matched = true;
                 }
             }
+            // A listener can draw a frame, which brings newer ones.
             self.a11y
                 .action_listeners
-                .insert(request.target_node, listeners);
+                .entry(request.target_node)
+                .or_insert(listeners);
             if matched {
                 return;
             }

@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Action as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{
+    Action as _, App, Entity, Modifiers, TestAppContext, VisualTestContext, Window, px, size,
+};
 use teams_core::ChatSection;
 
 use crate::app_state::{AppEvent, AppState};
@@ -40,14 +42,16 @@ fn press(visual: &mut VisualTestContext, keys: &str) {
     collect(visual, None);
 }
 
+pub(super) fn shell_view(window: &Window, cx: &App) -> Entity<AppShell> {
+    let root = window.root::<Root>().flatten().expect("a mounted window");
+    let shell = root.read(cx).view().clone().downcast::<AppShell>();
+    shell.expect("the shell is the main view")
+}
+
 /// The main window does this when the focused element goes.
-fn focus_shell(visual: &mut VisualTestContext) {
+pub(super) fn focus_shell(visual: &mut VisualTestContext) {
     visual.update(|window, cx| {
-        let root = window.root::<Root>().flatten().expect("a mounted window");
-        let shell = root.read(cx).view().clone().downcast::<AppShell>();
-        shell
-            .expect("the shell is the main view")
-            .update(cx, |shell, cx| shell.restore_focus(window, cx));
+        shell_view(window, cx).update(cx, |shell, cx| shell.restore_focus(window, cx));
     });
 }
 
@@ -232,10 +236,22 @@ fn new_message_and_new_section_sit_next_to_new_chat(cx: &mut TestAppContext) {
     let (mut visual, app) = shell(cx);
     assert_eq!(
         open_menu(&mut visual, "chat-list-new-items"),
-        ["New message", "New section"]
+        ["New message", "New storyline post", "New section"]
     );
     choose(&mut visual, "New message");
     app.read_with(&visual, |state, _| assert!(state.new_chat));
+}
+
+#[gpui_kit::test]
+fn a_new_storyline_post_is_offered_only_to_those_who_may_write_one(cx: &mut TestAppContext) {
+    let (mut visual, app) = shell(cx);
+    app.update(&mut visual, |state, _| {
+        state.storyline_policy.allow_storyline_post = false;
+    });
+    assert_eq!(
+        open_menu(&mut visual, "chat-list-new-items"),
+        ["New message", "New section"]
+    );
 }
 
 #[gpui_kit::test]
@@ -283,7 +299,12 @@ fn combined_view_filter_keeps_collapse_all_when_teams_section_is_collapsed(
     press(&mut visual, COLLAPSE_ALL);
     assert_eq!(
         open_menu(&mut visual, "chat-list-more"),
-        ["Mark all as read", "Expand all sections", "Customize view"]
+        [
+            "Mark all as read",
+            "Expand all sections",
+            "Your teams and channels",
+            "Customize view"
+        ]
     );
     // Close the open menu, open the chat filter, and type a query so the Teams section
     // and matching teams are held open despite TEAMS_SECTION_ID being stored collapsed.
@@ -297,6 +318,7 @@ fn combined_view_filter_keeps_collapse_all_when_teams_section_is_collapsed(
         [
             "Mark all as read",
             "Collapse all sections",
+            "Your teams and channels",
             "Customize view"
         ]
     );
@@ -426,7 +448,7 @@ fn a_document_takes_the_place_of_the_chats_until_it_is_closed(cx: &mut TestAppCo
         });
         collect(visual, None);
         assert!(visual.debug_bounds(PAGE).is_some());
-        assert!(visual.debug_bounds("sidebar").is_none());
+        assert!(visual.debug_bounds("shell/islands/sidebar").is_none());
     };
     open(&mut visual);
     click(&mut visual, "document-close");

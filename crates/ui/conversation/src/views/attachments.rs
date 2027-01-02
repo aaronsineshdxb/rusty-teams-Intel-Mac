@@ -5,7 +5,9 @@ use crate::views::image_memory::bounded;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use app_ui_kit::spoken::SpokenControl as _;
+use app_ui_kit::key_stops::{key_stops_wanted, passed_by_tab};
+use app_ui_kit::list_cursor::TabStop as _;
+use app_ui_kit::spoken::{SpokenControl as _, read_text};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -27,8 +29,8 @@ use crate::inline_video;
 use crate::remote_image;
 use crate::render::link_menu::fill_link_menu;
 use crate::render::{
-    Block, TableLayout, render_blocks_in_full, render_blocks_with_images, render_table_with_layout,
-    table_images,
+    Block, TableLayout, has_links, render_blocks_in_full, render_blocks_with_images,
+    render_table_with_layout, table_images,
 };
 use crate::rows::LocalImage;
 use crate::theme;
@@ -70,6 +72,8 @@ pub struct ImageActions {
 pub struct FileActions {
     pub states: Vec<Option<DownloadState>>,
     pub activate: FileActivate,
+    /// Puts the file at the top of the chat.
+    pub add_tab: Option<FileActivate>,
     pub preview: FilePreview,
     /// The account's profile for the video player, Windows only.
     pub video: Option<WebViewProfile>,
@@ -89,17 +93,19 @@ fn ask_before_opening(
         .and_then(|url| url.host_str().map(str::to_owned));
     window.open_alert_dialog(cx, move |alert, _, _| {
         let open = open.clone();
+        let text = tr("conversation.external_file.text");
+        let host = host.clone();
         alert
             .title(tr("conversation.external_file.title"))
+            .accessibility_description(format!("{text} {}", host.as_deref().unwrap_or_default()))
             .description(
                 v_flex()
                     .gap(px(4.))
-                    .child(tr("conversation.external_file.text"))
-                    .children(host.clone().map(|host| {
-                        div()
+                    .child(read_text("external-file-text", text))
+                    .children(host.map(|host| {
+                        read_text("external-file-host", host)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
-                            .child(host)
                     })),
             )
             .footer(
@@ -255,6 +261,7 @@ fn image_view(
     });
     let open_path = path.clone();
     MessagePicture {
+        is_key_stop: key_stops_wanted(),
         frame,
         id: image_id,
         path,
@@ -324,6 +331,7 @@ fn save_button(
                 activate(index, cx);
             }
         });
+    let button = passed_by_tab(button, !clickable);
     match look.percent {
         Some(percent) => button.child(
             div()
@@ -461,6 +469,9 @@ fn file_view(
     let download = actions
         .filter(|_| card.kind != FileKind::Loop)
         .map(|actions| actions.activate.clone());
+    let add_tab = actions
+        .filter(|_| !card.open_url.is_empty())
+        .and_then(|actions| actions.add_tab.clone());
     let video = actions.and_then(|actions| actions.video.clone());
     let preview = file_preview(card, &id, directory, video);
     let loop_body = directory
@@ -502,7 +513,17 @@ fn file_view(
     v_flex()
         .id(ElementId::Name(id.into()))
         .debug_selector(|| FILE_CARD_TAG.into())
-        .button_named(file_label(card))
+        .aria_label(file_label(card))
+        // macOS leaves out what is inside a button.
+        .role(
+            match loop_body
+                .as_ref()
+                .is_some_and(|body| has_links(&body.blocks))
+            {
+                true => Role::Group,
+                false => Role::Button,
+            },
+        )
         .relative()
         .overflow_hidden()
         .w_full()
@@ -542,8 +563,18 @@ fn file_view(
             }
         })
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .menu_key_as_right_click()
         .context_menu(move |popup, window, cx| {
-            let popup = fill_link_menu(popup, menu_url.clone(), window, cx);
+            let popup = fill_link_menu(popup, menu_url.clone(), window, cx).when_some(
+                add_tab.clone(),
+                |popup, add_tab| {
+                    popup.item(
+                        PopupMenuItem::new(tr("chat_tabs.add"))
+                            .icon(menu_icon(IconName::Plus))
+                            .on_click(move |_, _, cx| add_tab(index, cx)),
+                    )
+                },
+            );
             let Some(download) = download.clone() else {
                 return popup;
             };
@@ -998,6 +1029,7 @@ mod tests {
             let actions = super::FileActions {
                 states: vec![None],
                 activate: std::rc::Rc::new(|_, _| {}),
+                add_tab: None,
                 preview: std::rc::Rc::new(move |_, _, _| {
                     opened.set(opened.get() + 1);
                     true

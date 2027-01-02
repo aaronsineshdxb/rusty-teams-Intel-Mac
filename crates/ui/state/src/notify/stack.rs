@@ -2,9 +2,11 @@ use chrono::{DateTime, Utc};
 use std::time::{Duration, Instant};
 
 use app_desktop::notify::wake::Waker;
+use gpui_kit::Entity;
 
 use super::calendar_alerts::{CalendarAlert, EventTarget};
-use super::rules::{ChatKind, Incoming, Preview};
+use super::rules::{ChatKind, Incoming, Preview, Stay};
+use crate::app_state::AppState;
 
 pub const MAX_VISIBLE: usize = 3;
 pub const MESSAGE_DURATION: Duration = Duration::from_secs(6);
@@ -75,6 +77,8 @@ pub struct ToastTimer {
     first_shown: Instant,
     started: Instant,
     duration: Duration,
+    mention: bool,
+    pub stay: Stay,
     paused: Option<Instant>,
     paused_total: Duration,
 }
@@ -84,15 +88,60 @@ impl ToastTimer {
         ToastTimer {
             first_shown: now,
             started: now,
-            duration: base_duration(mention),
+            duration: base_duration(mention, Stay::Automatic),
+            mention,
+            stay: Stay::Automatic,
             paused: None,
             paused_total: Duration::ZERO,
         }
     }
 
+    pub fn staying(self, stay: Stay) -> Self {
+        ToastTimer {
+            duration: base_duration(self.mention, stay),
+            stay,
+            ..self
+        }
+    }
+
+    /// Whether it was shown for as long as it would be without a chosen time.
+    fn had_its_time(&self, now: Instant) -> bool {
+        self.stay != Stay::Automatic
+            && self.paused.is_none()
+            && (self.elapsed(now) >= base_duration(self.mention, Stay::Automatic)
+                || self.age(now) >= MAX_TOTAL)
+    }
+
+    /// Takes the time chosen now, for a card that is already shown.
+    fn follow(&mut self, stay: Stay, now: Instant) {
+        if stay != self.stay {
+            self.stay = stay;
+            self.first_shown = now;
+            self.paused_total = Duration::ZERO;
+        }
+    }
+
+    fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.first_shown)
+            .saturating_sub(self.paused_total)
+    }
+
+    /// New messages keep a toast open, but not for ever.
+    fn cap(&self) -> Duration {
+        match self.stay {
+            Stay::Automatic => MAX_TOTAL,
+            Stay::Seconds(_) => self.stays_for() + MAX_TOTAL,
+        }
+    }
+
+    fn stays_for(&self) -> Duration {
+        base_duration(self.mention, self.stay)
+    }
+
     pub fn restart(&mut self, now: Instant, mention: bool) {
         self.started = now;
-        self.duration = base_duration(mention);
+        self.mention = mention;
+        self.duration = self.stays_for();
         if self.paused.is_some() {
             self.paused = Some(now);
         }
@@ -103,10 +152,14 @@ impl ToastTimer {
     }
 
     pub fn resume(&mut self, now: Instant) {
+        let left = self.duration.saturating_sub(self.elapsed(now));
         if let Some(paused_at) = self.paused.take() {
             self.paused_total += now.saturating_duration_since(paused_at);
             self.started = now;
-            self.duration = RESUME_REMAINING;
+            self.duration = match self.stay {
+                Stay::Automatic => RESUME_REMAINING,
+                Stay::Seconds(_) => left.max(RESUME_REMAINING),
+            };
         }
     }
 
@@ -120,19 +173,15 @@ impl ToastTimer {
         if self.paused.is_some() {
             return false;
         }
-        self.elapsed(now) >= self.duration
-            || now
-                .saturating_duration_since(self.first_shown)
-                .saturating_sub(self.paused_total)
-                >= MAX_TOTAL
+        self.elapsed(now) >= self.duration || self.age(now) >= self.cap()
     }
 }
 
-fn base_duration(mention: bool) -> Duration {
-    if mention {
-        MENTION_DURATION
-    } else {
-        MESSAGE_DURATION
+pub fn base_duration(mention: bool, stay: Stay) -> Duration {
+    match stay {
+        Stay::Seconds(seconds) => Duration::from_secs(seconds.into()),
+        Stay::Automatic if mention => MENTION_DURATION,
+        Stay::Automatic => MESSAGE_DURATION,
     }
 }
 
@@ -195,6 +244,14 @@ pub enum ToastReaction {
     Failed,
 }
 
+/// For a screen reader: beside an open reply the card shows no sign of a reaction.
+#[derive(Debug, Clone, Default)]
+pub struct SentReactions {
+    pub count: usize,
+    /// What the last one is and whose message has it.
+    pub words: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastModel {
     pub id: u64,
@@ -214,6 +271,9 @@ pub struct ToastModel {
     pub reply_text: String,
     /// Incremented on each reply submission so late completions cannot overwrite a newer attempt.
     pub reply_attempt: u64,
+    /// The card stays as it is when a retry fails too, so a screen reader needs the number.
+    pub reply_failures: usize,
+    pub sent_reactions: SentReactions,
     /// Original card ID for a recovery card, so a retry's success only clears its own recovery cards.
     pub reply_origin: Option<u64>,
     /// Set from opening the reply field of a channel post until it is closed. Stays when newer
@@ -237,7 +297,9 @@ pub struct ToastModel {
     /// Set for a message of an org the window does not show; clicking switches to that org.
     pub org: Option<app_base::orgs::Org>,
     /// The loaded org whose state the message came from, when the window does not show it.
-    pub source: Option<gpui_kit::Entity<crate::app_state::AppState>>,
+    pub source: Option<Entity<AppState>>,
+    /// The account of a message from an org that is not open. Such a message has no `source`.
+    pub watched_by: Option<Entity<AppState>>,
 }
 
 impl ToastModel {
@@ -282,6 +344,14 @@ impl ToastModel {
         self.fade.is_leaving()
     }
 
+    pub fn fade_back_in(&mut self, now: Instant, duration: Duration) {
+        self.fade = Fade::new(self.opacity(now), 1., now, duration, Curve::Linear);
+    }
+
+    fn is_of_chat(&self, source: Option<&Entity<AppState>>, conversation_id: &str) -> bool {
+        self.conversation_id == conversation_id && self.source.as_ref() == source
+    }
+
     pub fn takes_new_messages(&self) -> bool {
         self.agent.is_none()
             && !self.status_change
@@ -312,6 +382,8 @@ pub struct ToastStack {
     toasts: Vec<ToastModel>,
     next_id: u64,
     waker: Option<Waker>,
+    /// For the toasts that come from now on.
+    pub stay: Stay,
 }
 
 impl ToastStack {
@@ -324,17 +396,18 @@ impl ToastStack {
     }
 
     /// A new toast needs the notification center's fast tick; wake it if it sleeps.
-    fn add(&mut self, toast: ToastModel) {
+    fn add(&mut self, mut toast: ToastModel) {
+        toast.timer = toast.timer.staying(self.stay);
         self.toasts.push(toast);
         if let Some(waker) = &self.waker {
             waker.wake();
         }
     }
 
-    pub fn note_newer_post(&mut self, incoming: &Incoming) {
+    pub fn note_newer_post(&mut self, source: Option<&Entity<AppState>>, incoming: &Incoming) {
         self.toasts
             .iter_mut()
-            .filter(|toast| toast.conversation_id == incoming.conversation_id)
+            .filter(|toast| toast.is_of_chat(source, &incoming.conversation_id))
             // A tag mention is told late: it can be older than the post that is answered.
             .filter(|toast| {
                 toast
@@ -345,11 +418,23 @@ impl ToastStack {
             .for_each(|answering| answering.newer_posts = true);
     }
 
-    pub fn push(&mut self, incoming: &Incoming, now: Instant) -> PushOutcome {
-        self.note_newer_post(incoming);
+    #[cfg(test)]
+    fn push(&mut self, incoming: &Incoming, now: Instant) -> PushOutcome {
+        self.push_from(None, incoming, now)
+    }
+
+    /// Two accounts can be in the same chat. Each has a card of its own, as a reply goes out from
+    /// the account of the card.
+    pub fn push_from(
+        &mut self,
+        source: Option<&Entity<AppState>>,
+        incoming: &Incoming,
+        now: Instant,
+    ) -> PushOutcome {
+        self.note_newer_post(source, incoming);
         // The newest card: an older one of the same channel may have been kept for a reply.
         if let Some(existing) = self.toasts.iter_mut().rfind(|toast| {
-            toast.takes_new_messages() && toast.conversation_id == incoming.conversation_id
+            toast.takes_new_messages() && toast.is_of_chat(source, &incoming.conversation_id)
         }) {
             let became_mention = incoming.mentions_me && !existing.mentions_me;
             existing.count += 1;
@@ -370,6 +455,7 @@ impl ToastStack {
                 existing.urgent = incoming.is_urgent();
             }
             let mention = existing.mentions_me;
+            existing.timer.follow(self.stay, now);
             existing.timer.restart(now, mention);
             return PushOutcome {
                 id: existing.id,
@@ -377,11 +463,26 @@ impl ToastStack {
                 became_mention,
             };
         }
+        let id = self.push_card(incoming, now);
+        if let Some(card) = self.get_mut(id) {
+            card.source = source.cloned();
+        }
         PushOutcome {
-            id: self.push_card(incoming, now),
+            id,
             bundled: false,
             became_mention: false,
         }
+    }
+
+    /// Shows a card that was handed to the system, which did not take it.
+    pub fn put_back(&mut self, card: ToastModel, now: Instant) {
+        let queued = self.toasts.len() >= MAX_VISIBLE;
+        self.add(ToastModel {
+            timer: ToastTimer::new(now, card.timer.mention),
+            queued,
+            fade: Fade::new(0., 1., now, FADE_IN, Curve::Linear),
+            ..card
+        });
     }
 
     /// A message whose reply could not be sent, with the text ready to send again. It has a card
@@ -390,6 +491,7 @@ impl ToastStack {
         let id = self.push_card(incoming, now);
         if let Some(card) = self.get_mut(id) {
             card.reply = ReplyState::Failed;
+            card.reply_origin = Some(id);
             card.reply_text = text;
             // Nobody counted the posts that came to the channel before this card.
             card.answering = Some(Answering {
@@ -412,6 +514,7 @@ impl ToastStack {
                 && (!is_channel || card.message_id == sent.message_id)
             {
                 card.reply = ReplyState::Failed;
+                card.reply_failures += 1;
                 card.reply_text = sent.reply_text;
                 if is_channel {
                     // Posts that came while the field was closed were not counted.
@@ -435,6 +538,8 @@ impl ToastStack {
             timer: ToastTimer::new(now, sent.mentions_me),
             reply: ReplyState::Failed,
             reply_attempt: 0,
+            reply_failures: 0,
+            sent_reactions: SentReactions::default(),
             reply_origin: Some(origin),
             answering: Some(Answering {
                 newer_posts: is_channel,
@@ -490,6 +595,8 @@ impl ToastStack {
             reply: ReplyState::Closed,
             reply_text: String::new(),
             reply_attempt: 0,
+            reply_failures: 0,
+            sent_reactions: SentReactions::default(),
             reply_origin: None,
             answering: None,
             reaction: ToastReaction::None,
@@ -506,6 +613,7 @@ impl ToastStack {
             os_sound: false,
             org: None,
             source: None,
+            watched_by: None,
         });
         self.next_id
     }
@@ -535,6 +643,8 @@ impl ToastStack {
             reply: ReplyState::Closed,
             reply_text: String::new(),
             reply_attempt: 0,
+            reply_failures: 0,
+            sent_reactions: SentReactions::default(),
             reply_origin: None,
             answering: None,
             reaction: ToastReaction::None,
@@ -551,6 +661,7 @@ impl ToastStack {
             os_sound: false,
             org: None,
             source: None,
+            watched_by: None,
         });
         self.next_id
     }
@@ -581,6 +692,8 @@ impl ToastStack {
             reply: ReplyState::Closed,
             reply_text: String::new(),
             reply_attempt: 0,
+            reply_failures: 0,
+            sent_reactions: SentReactions::default(),
             reply_origin: None,
             answering: None,
             reaction: ToastReaction::None,
@@ -597,6 +710,7 @@ impl ToastStack {
             os_sound: false,
             org: None,
             source: None,
+            watched_by: None,
         });
         self.next_id
     }
@@ -634,6 +748,8 @@ impl ToastStack {
             reply: ReplyState::Closed,
             reply_text: String::new(),
             reply_attempt: 0,
+            reply_failures: 0,
+            sent_reactions: SentReactions::default(),
             reply_origin: None,
             hovered: false,
             time: String::new(),
@@ -648,6 +764,7 @@ impl ToastStack {
             os_sound: false,
             org: None,
             source: None,
+            watched_by: None,
         });
         self.next_id
     }
@@ -680,6 +797,8 @@ impl ToastStack {
             reply: ReplyState::Closed,
             reply_text: String::new(),
             reply_attempt: 0,
+            reply_failures: 0,
+            sent_reactions: SentReactions::default(),
             reply_origin: None,
             answering: None,
             reaction: ToastReaction::None,
@@ -696,6 +815,7 @@ impl ToastStack {
             os_sound: false,
             org: Some(message.org.clone()),
             source: None,
+            watched_by: None,
         });
         self.next_id
     }
@@ -743,7 +863,7 @@ impl ToastStack {
         for toast in self.toasts.iter_mut().take(MAX_VISIBLE) {
             if toast.queued {
                 toast.queued = false;
-                toast.timer = ToastTimer::new(now, toast.mentions_me);
+                toast.timer = ToastTimer::new(now, toast.mentions_me).staying(self.stay);
                 toast.fade = Fade::new(0., 1., now, fade_in, Curve::Linear);
             }
         }
@@ -779,7 +899,7 @@ impl ToastStack {
             .iter_mut()
             .filter(|toast| toast.is_leaving() && !toast.dismissed)
         {
-            toast.fade = Fade::new(toast.opacity(now), 1., now, duration, Curve::Linear);
+            toast.fade_back_in(now, duration);
         }
     }
 
@@ -803,17 +923,23 @@ impl ToastStack {
         self.toasts.is_empty()
     }
 
+    /// The toasts to take away now. While others wait for a place, the first ones make room as
+    /// soon as they were shown for their usual time.
     pub fn expired(&self, now: Instant) -> Vec<u64> {
-        self.toasts
-            .iter()
-            .filter(|toast| {
-                !toast.queued
-                    && !toast.is_leaving()
-                    && !toast.holds_open()
-                    && toast.timer.expired(now)
-            })
-            .map(|toast| toast.id)
-            .collect()
+        let leaving = self.visible().iter().filter(|toast| toast.is_leaving());
+        let mut wanted = self.queued_count().saturating_sub(leaving.count());
+        let mut expired = Vec::new();
+        for toast in &self.toasts {
+            if toast.queued || toast.is_leaving() || toast.holds_open() {
+                continue;
+            }
+            let makes_room = wanted > 0 && toast.timer.had_its_time(now);
+            if makes_room || toast.timer.expired(now) {
+                expired.push(toast.id);
+                wanted = wanted.saturating_sub(1);
+            }
+        }
+        expired
     }
 }
 
@@ -866,7 +992,7 @@ mod tests {
         let newer_posts = |stack: &mut ToastStack, seconds: i64| {
             let mut post = incoming("channel", false);
             post.created_at = answered.created_at + chrono::TimeDelta::seconds(seconds);
-            stack.note_newer_post(&post);
+            stack.note_newer_post(None, &post);
             let toast = stack.get_mut(id).unwrap();
             toast.answering.as_ref().unwrap().newer_posts
         };
@@ -1079,6 +1205,66 @@ mod tests {
         timer.resume(resumed);
         assert!(!timer.expired(resumed + Duration::from_millis(1900)));
         assert!(timer.expired(resumed + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn a_chosen_time_counts_for_every_toast_and_survives_a_pause() {
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        for mention in [false, true] {
+            let mut stack = ToastStack {
+                stay: Stay::Seconds(60),
+                ..Default::default()
+            };
+            let id = stack.push(&incoming("a", mention), now).id;
+            assert!(stack.expired(after(59)).is_empty());
+            assert_eq!(stack.expired(after(60)), vec![id]);
+            let timer = &mut stack.get_mut(id).unwrap().timer;
+            timer.pause(after(10));
+            timer.resume(after(100));
+            assert!(stack.expired(after(149)).is_empty());
+            assert_eq!(stack.expired(after(150)), vec![id]);
+            stack.push(&incoming("a", mention), after(149));
+            assert!(stack.expired(after(169)).is_empty());
+            assert_eq!(stack.expired(after(170)), vec![id]);
+        }
+    }
+
+    #[test]
+    fn a_shorter_time_starts_with_the_next_message() {
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let mut stack = ToastStack {
+            stay: Stay::Seconds(300),
+            ..Default::default()
+        };
+        let id = stack.push(&incoming("a", false), now).id;
+        stack.stay = Stay::Seconds(5);
+        stack.push(&incoming("a", false), after(60));
+        assert!(stack.expired(after(64)).is_empty());
+        assert_eq!(stack.expired(after(65)), vec![id]);
+    }
+
+    #[test]
+    fn a_long_time_makes_nobody_wait() {
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let mut stack = ToastStack {
+            stay: Stay::Seconds(300),
+            ..Default::default()
+        };
+        let first = stack.push(&incoming("a", false), now).id;
+        for chat in ["b", "c"] {
+            stack.push(&incoming(chat, false), now);
+        }
+        assert!(stack.expired(after(30)).is_empty());
+        stack.push(&incoming("d", true), after(30));
+        assert_eq!(stack.expired(after(30)), vec![first]);
+        // New messages in the same chat keep nobody waiting for long either.
+        stack.push(&incoming("a", false), after(30));
+        assert_eq!(stack.expired(after(30)), vec![first]);
+        stack.fade_out(first, after(30), FAST_FADE);
+        assert!(stack.expired(after(30)).is_empty());
     }
 
     #[test]

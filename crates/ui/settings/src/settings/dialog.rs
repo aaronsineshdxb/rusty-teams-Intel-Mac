@@ -1,5 +1,6 @@
 use app_ui_kit::settings_controls::PAGE_PADDING;
 use app_ui_kit::settings_search;
+use app_ui_kit::spoken::{SpokenControl as _, announcement, read_heading};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -15,7 +16,7 @@ use super::mcp::McpView;
 use super::nav::{NavLayout, NavSearch, first_match, label, matches, render_nav};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::sign_in_browser_form::SignInBrowserForm;
-use super::{about, appearance, calendar, calls, chats, files, general, notifications};
+use super::{about, accounts, appearance, calendar, calls, chats, files, general, notifications};
 use crate::active_locale::localized_input;
 use crate::agents::AgentsSettings;
 use crate::app_state::AppState;
@@ -197,8 +198,10 @@ impl SettingsDialog {
             self.privacy = None;
         }
         if section == SettingsSection::Calls {
-            self.app
-                .update(cx, |state, cx| state.refresh_caption_attribution(cx));
+            self.app.update(cx, |state, cx| {
+                state.refresh_caption_attribution(cx);
+                state.refresh_second_call(cx);
+            });
         }
         if section == SettingsSection::Mcp && self.mcp.is_none() {
             let app = self.app.clone();
@@ -211,9 +214,14 @@ impl SettingsDialog {
             .detach();
             self.mcp = Some(mcp);
         }
-        if section == SettingsSection::Agents && self.agents.is_none() {
-            self.agents = crate::agents::runs_handle(cx)
-                .map(|runs| cx.new(|cx| AgentsSettings::new(runs, cx)));
+        if section == SettingsSection::Agents {
+            match &self.agents {
+                Some(agents) => agents.update(cx, |agents, _| agents.forget_results()),
+                None => {
+                    self.agents = crate::agents::runs_handle(cx)
+                        .map(|runs| cx.new(|cx| AgentsSettings::new(runs, cx)));
+                }
+            }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if section == SettingsSection::General {
@@ -221,7 +229,11 @@ impl SettingsDialog {
                 // A drive can come back or go away while Settings is open.
                 Some(form) => form.update(cx, |form, cx| form.refresh_availability(window, cx)),
                 None => {
-                    self.sign_in_browser = Some(cx.new(|cx| SignInBrowserForm::new(window, cx)));
+                    let state = self.app.read(cx);
+                    let profile = state.mode.context.chrome_profile_name();
+                    let profile = state.account.scoped(profile).into_owned();
+                    self.sign_in_browser =
+                        Some(cx.new(|cx| SignInBrowserForm::new(profile, window, cx)));
                 }
             }
         }
@@ -330,6 +342,7 @@ impl SettingsDialog {
                 .privacy
                 .clone()
                 .map_or_else(|| div().into_any_element(), |view| view.into_any_element()),
+            SettingsSection::Accounts => accounts::render(&self.app, cx).into_any_element(),
             SettingsSection::Files => files::render(&self.app, cx).into_any_element(),
             SettingsSection::Calls => calls::render(&self.center, &self.app, cx).into_any_element(),
             SettingsSection::Calendar => {
@@ -382,11 +395,12 @@ impl SettingsDialog {
                     .line_height(px(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .child(label(self.section)),
+                    .child(read_heading("settings-page-title", label(self.section))),
             )
             .child(
                 div()
                     .id("settings-close")
+                    .button_named(tr("common.close"))
                     .debug_selector(|| "settings/main/header/close".into())
                     .size(px(CLOSE_SIZE))
                     .flex_none()
@@ -396,7 +410,7 @@ impl SettingsDialog {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|button| button.bg(theme::popup_hover()))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsDialogEvent::Close)))
+                    .on_press(cx.listener(|_, _, _, cx| cx.emit(SettingsDialogEvent::Close)))
                     .child(icon(IconName::X, 16., theme::text_muted())),
             )
     }
@@ -504,6 +518,8 @@ impl Render for SettingsDialog {
             .child(
                 h_flex()
                     .id("settings-dialog")
+                    .role(Role::Dialog)
+                    .aria_label(tr("common.settings"))
                     .debug_selector(|| "settings".into())
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::on_key_down))
@@ -518,6 +534,13 @@ impl Render for SettingsDialog {
                     .text_color(theme::text())
                     .occlude()
                     .child(nav)
+                    .when(
+                        !query.trim().is_empty() && matches(self.section, &query),
+                        |dialog| {
+                            // Typing can show another page.
+                            dialog.child(announcement("settings-found-page", label(self.section)))
+                        },
+                    )
                     .child(
                         v_flex()
                             .debug_selector(|| "settings/main".into())
@@ -526,7 +549,7 @@ impl Render for SettingsDialog {
                             .h_full()
                             .child(self.header(metrics, cx))
                             .when(self.section == SettingsSection::Mcp, |panel| {
-                                panel.children(super::mcp::save_warning(cx))
+                                panel.children(super::mcp::save_warning(&self.app, cx))
                             })
                             .child(with_top_edge(body, &self.body_scroll, BODY_SCROLL_DIVIDER)),
                     ),

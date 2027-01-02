@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use gpui_kit::component::input::Enter;
 use gpui_kit::*;
@@ -70,6 +70,7 @@ actions!(
         OpenAgents,
         OpenChatFilter,
         PopOutSelectedChat,
+        PopOutNewChat,
         FindInChat,
         FilterUnreadChats,
         FilterNonMeetingChats,
@@ -110,9 +111,11 @@ actions!(
         AcceptCall,
         DeclineCall,
         JoinMeetingFromToast,
+        OpenChatFromReminder,
         HangUpCall,
         ToggleCallCamera,
         ToggleCallShare,
+        GoToShareBar,
         ToggleCallHand,
         ToggleCallSpeaker,
         OpenLobbyList,
@@ -154,6 +157,11 @@ actions!(
 #[derive(Action, Clone, PartialEq, Eq)]
 #[action(namespace = teams, no_json)]
 pub struct OpenHeaderTab(pub usize);
+
+/// The app at a place of the app bar, counted from 0.
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = teams, no_json)]
+pub struct OpenAppAt(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
@@ -226,6 +234,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shortcut!(General, Global, "New chat", "ctrl-n", Some("cmd-n"), NewChat),
     shortcut!(General, OutsideTextFields, "Pop out selected chat", "ctrl-enter", Some("cmd-enter"), PopOutSelectedChat),
     shortcut!(General, GlobalOverTextFields, "Open conversation in new window", "ctrl-o", Some("cmd-o"), PopOutSelectedChat),
+    shortcut!(General, GlobalOverTextFields, "Start a chat in a new window", "ctrl-shift-n", Some("cmd-shift-n"), PopOutNewChat),
     shortcut!(General, GlobalOverTextFields, "Show commands", "ctrl-/", Some("cmd-/"), ShowCommands),
     shortcut!(General, GlobalOverTextFields, "Keyboard shortcuts", "ctrl-.", Some("cmd-."), ShowShortcuts),
     shortcut!(General, GlobalOverTextFields, "Open Help", "f1", None, OpenHelp),
@@ -236,7 +245,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shortcut!(General, Global, "Set presence status to Available", "alt-shift-q", None, SetPresenceAvailable),
     shortcut!(General, Global, "Set presence status to Busy", "alt-shift-y", None, SetPresenceBusy),
     shortcut!(General, Global, "Set presence status to Do Not Disturb", "alt-shift-u", None, SetPresenceDoNotDisturb),
-    shortcut!(General, Global, "Set presence status to Be Right Back", "alt-shift-k", None, SetPresenceBeRightBack),
+    shortcut!(General, Global, "Set presence status to Be Right Back", "alt-shift-k", Some("alt-shift-i"), SetPresenceBeRightBack),
     shortcut!(General, Global, "Set presence status to Away", "alt-shift-w", None, SetPresenceAway),
     shortcut!(Navigation, GlobalOverTextFields, "Open Activity", "ctrl-1", Some("cmd-1"), OpenActivity),
     shortcut!(Navigation, GlobalOverTextFields, "Show Chats", "ctrl-2", Some("cmd-2"), OpenChatsTab),
@@ -295,7 +304,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shortcut!(Calendar, Calendar, "Create a new event", "alt-n", None, CalendarNewEvent),
     shortcut!(Calendar, MeetingForm, "Save/send meeting request", "ctrl-s", Some("cmd-s"), SaveMeeting),
     shortcut!(Composer, GlobalOverTextFields, "Find in chat", "ctrl-f", Some("cmd-f"), FindInChat),
-    shortcut!(Composer, Global, "Reply to the message under the pointer", "alt-r", None, ReplyToHovered),
+    shortcut!(Composer, Global, "Reply to the message under the pointer", "alt-r", Some("cmd-shift-r"), ReplyToHovered),
     shortcut!(Composer, Global, "Reply to the last message", "alt-shift-r", None, ReplyToLastMessage),
     shortcut!(Composer, GlobalOverTextFields, "React to the last message", "ctrl-alt-r", Some("cmd-alt-r"), ReactToLastMessage),
     shortcut!(Composer, Composer, "Edit last message", "ctrl-up", Some("cmd-up"), EditLastMessage),
@@ -313,7 +322,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shortcut!(Composer, Composer, "Paste as plain text", "ctrl-shift-v", Some("cmd-shift-v"), PastePlainText),
     shortcut!(Composer, Composer, "Schedule send", "ctrl-shift-enter", None, ScheduleSend),
     shortcut!(Composer, Composer, "Mark as important", "ctrl-shift-i", Some("cmd-shift-i"), ToggleImportant),
-    shortcut!(Composer, Composer, "Attach file", "alt-shift-o", None, AttachFile),
+    shortcut!(Composer, Composer, "Attach file", "alt-shift-o", Some("cmd-alt-o"), AttachFile),
     shortcut!(Composer, Composer, "Insert column or row", "ctrl-alt-=", None, InsertTableLine),
     shortcut!(Composer, Composer, "Delete column, row, or table", "ctrl-alt--", None, RemoveTableLine),
     shortcut!(Composer, Composer, "Code block", "ctrl-shift-b", None, ToggleCodeBlock),
@@ -324,21 +333,24 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shortcut!(Composer, Composer, "Heading 2", "ctrl-alt-2", None, SetHeading2),
     shortcut!(Composer, Composer, "Heading 3", "ctrl-alt-3", None, SetHeading3),
     shortcut!(Composer, Composer, "Paragraph", "ctrl-alt-p", None, SetParagraph),
+    // Before the keys that accept a call: on a Mac they share some, and the later one goes first.
+    shortcut!(Calls, GlobalOverTextFields, "Toggle live captions", "alt-shift-c", Some("cmd-shift-a"), ToggleLiveCaptions),
+    shortcut!(Calls, GlobalOverTextFields, "Start an audio call in this chat", "alt-shift-a", Some("cmd-alt-s"), StartAudioCall),
+    shortcut!(Calls, GlobalOverTextFields, "Start a video call in this chat", "alt-shift-v", Some("cmd-shift-s"), StartVideoCall),
     shortcut!(Calls, GlobalOverTextFields, "Accept video call", "ctrl-shift-a", Some("cmd-shift-a"), AcceptCall),
     shortcut!(Calls, GlobalOverTextFields, "Accept audio call", "ctrl-shift-s", Some("cmd-shift-s"), AcceptAudioCall),
     shortcut!(Calls, GlobalOverTextFields, "Decline call", "ctrl-shift-d", Some("cmd-shift-d"), DeclineCall),
     shortcut!(Calls, GlobalOverTextFields, "Join the meeting from its reminder", "ctrl-shift-j", Some("cmd-shift-j"), JoinMeetingFromToast),
+    shortcut!(Calls, GlobalOverTextFields, "Open the meeting chat from its reminder", "ctrl-shift-r", Some("ctrl-cmd-c"), OpenChatFromReminder),
     shortcut!(Calls, GlobalOverTextFields, "Hang up or leave", "ctrl-shift-h", Some("cmd-shift-h"), HangUpCall),
     shortcut!(Calls, GlobalOverTextFields, "Mute or unmute", "ctrl-shift-m", Some("cmd-shift-m"), ToggleCallMute),
     shortcut!(Calls, GlobalOverTextFields, "Toggle speaker", "ctrl-shift-u", Some("cmd-shift-u"), ToggleCallSpeaker),
     shortcut!(Calls, GlobalOverTextFields, "Turn camera on or off", "ctrl-shift-o", Some("cmd-shift-o"), ToggleCallCamera),
     shortcut!(Calls, GlobalOverTextFields, "Open the share menu or stop sharing", "ctrl-shift-e", Some("cmd-shift-e"), ToggleCallShare),
+    shortcut!(Calls, GlobalOverTextFields, "Go to the sharing toolbar", "ctrl-shift-space", Some("cmd-shift-space"), GoToShareBar),
     shortcut!(Calls, GlobalOverTextFields, "Raise or lower hand", "ctrl-shift-k", Some("cmd-shift-k"), ToggleCallHand),
     shortcut!(Calls, GlobalOverTextFields, "Toggle background blur", "ctrl-shift-p", Some("cmd-shift-p"), ToggleBackgroundBlur),
-    shortcut!(Calls, GlobalOverTextFields, "Toggle live captions", "alt-shift-c", None, ToggleLiveCaptions),
     shortcut!(Calls, GlobalOverTextFields, "Open the lobby list", "ctrl-shift-y", Some("cmd-shift-y"), OpenLobbyList),
-    shortcut!(Calls, GlobalOverTextFields, "Start an audio call in this chat", "alt-shift-a", None, StartAudioCall),
-    shortcut!(Calls, GlobalOverTextFields, "Start a video call in this chat", "alt-shift-v", None, StartVideoCall),
     shortcut!(Calls, GlobalOverTextFields, "Full screen", "f11", None, ToggleCallFullscreen),
     shortcut!(Calls, GlobalOverTextFields, "Zoom in on shared content", "alt-shift-=", Some("cmd-alt-="), ZoomShareIn),
     shortcut!(Calls, GlobalOverTextFields, "Zoom out on shared content", "alt-shift--", Some("cmd-alt--"), ZoomShareOut),
@@ -376,50 +388,115 @@ const TAB_LABELS: [&str; 6] = [
     "Show Calls",
     "Open Agents",
 ];
-const TAB_KEYS: [(&str, &str); 6] = [
+const TAB_KEYS: [(&str, &str); 9] = [
     ("ctrl-1", "cmd-1"),
     ("ctrl-2", "cmd-2"),
     ("ctrl-3", "cmd-3"),
     ("ctrl-4", "cmd-4"),
     ("ctrl-5", "cmd-5"),
     ("ctrl-6", "cmd-6"),
+    ("ctrl-7", "cmd-7"),
+    ("ctrl-8", "cmd-8"),
+    ("ctrl-9", "cmd-9"),
+];
+const OPEN_APP: [fn() -> Box<dyn Action>; 9] = [
+    || Box::new(OpenAppAt(0)),
+    || Box::new(OpenAppAt(1)),
+    || Box::new(OpenAppAt(2)),
+    || Box::new(OpenAppAt(3)),
+    || Box::new(OpenAppAt(4)),
+    || Box::new(OpenAppAt(5)),
+    || Box::new(OpenAppAt(6)),
+    || Box::new(OpenAppAt(7)),
+    || Box::new(OpenAppAt(8)),
 ];
 
-thread_local! {
-    static TAB_PLACES: Cell<[&'static str; 6]> = const { Cell::new(TAB_LABELS) };
+/// The symbols a US keyboard types with Shift, in the order of the plain keys. Other English ones
+/// differ in a few, such as £ on a British 3: those keys do not work there.
+const PLAIN_KEYS: &str = "1234567890=";
+const SHIFTED_KEYS: &str = "!@#$%^&*()+";
+
+/// Whether the keyboard has the symbols of `SHIFTED_KEYS` with Shift. On others they are elsewhere: a
+/// French one types & without Shift, so Ctrl+1 would arrive as Ctrl+&. Linux names the layout
+/// "English (US)", macOS "com.apple.keylayout.US".
+fn is_english(layout: &str) -> bool {
+    match layout.strip_prefix("com.apple.keylayout.") {
+        Some("ABC-AZERTY" | "ABC-QWERTZ") => false,
+        Some(name) => ["ABC", "US", "British", "Australian", "Irish"]
+            .iter()
+            .any(|english| name.starts_with(english)),
+        // The programmer Dvorak types the symbols without Shift.
+        None => layout.starts_with("English") && !layout.contains("programmer"),
+    }
 }
 
-/// `shown` first, then the tabs the bar does not show.
-fn tab_places(shown: &[&'static str]) -> [&'static str; 6] {
-    let mut places = TAB_LABELS;
-    places.sort_by_key(|label| {
-        let place = shown.iter().position(|one| one == label);
-        place.unwrap_or(shown.len())
-    });
-    places
+/// Reads the keyboard layout again. True when that changes the keys of the shortcuts.
+fn read_layout(cx: &App) -> bool {
+    let english = is_english(cx.keyboard_layout().id());
+    ENGLISH_KEYBOARD.replace(english) != english
+}
+
+/// Binds the shortcuts again when the user switches to a keyboard with other symbols.
+pub fn follow_layout_changes(cx: &mut App) {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        cx.on_keyboard_layout_change(|cx| {
+            if read_layout(cx) {
+                bind_again(cx);
+            }
+        })
+        .detach();
+    }
+}
+
+/// How Linux and macOS send `keys` when it is Shift with a digit or =: they fold Shift into the
+/// symbol, so Ctrl+Shift+7 arrives as Ctrl+&.
+fn as_sent(keys: &str) -> Option<String> {
+    let pressed = Keystroke::parse(keys).ok()?;
+    let mut plain = PLAIN_KEYS.chars().map(String::from);
+    let place = plain.position(|key| key == pressed.key)?;
+    let symbol = SHIFTED_KEYS.chars().nth(place)?;
+    let modifiers = keys.strip_suffix(&pressed.key)?.replace("shift-", "");
+    pressed
+        .modifiers
+        .shift
+        .then(|| format!("{modifiers}{symbol}"))
+}
+
+thread_local! {
+    static ENGLISH_KEYBOARD: Cell<bool> = const { Cell::new(false) };
+    static TAB_PLACES: RefCell<Vec<Option<&'static str>>> = RefCell::new(tab_places(&[]));
+}
+
+/// `shown` first, where an app is `None`, then the tabs the bar does not show.
+fn tab_places(shown: &[Option<&'static str>]) -> Vec<Option<&'static str>> {
+    let hidden = TAB_LABELS.into_iter().map(Some);
+    let hidden = hidden.filter(|label| !shown.contains(label));
+    shown.iter().copied().chain(hidden).collect()
+}
+
+/// The number keys of a tab. `None` for other shortcuts.
+fn tab_keys(label: &str) -> Option<(&'static str, &'static str)> {
+    let place =
+        TAB_PLACES.with_borrow(|places| places.iter().position(|one| *one == Some(label)))?;
+    Some(TAB_KEYS.get(place).copied().unwrap_or_default())
 }
 
 /// Gives the tabs of the bar the number keys of their places.
-pub fn number_tabs(shown: &[&'static str], cx: &mut App) {
+pub fn number_tabs(shown: &[Option<&'static str>], cx: &mut App) {
     let places = tab_places(shown);
-    if TAB_PLACES.replace(places) != places {
+    if TAB_PLACES.with_borrow(|known| *known != places) {
+        TAB_PLACES.set(places);
         cx.defer(bind_again);
     }
 }
 
 impl Shortcut {
     pub fn default_keys(&self) -> &'static str {
-        match TAB_PLACES.get().iter().position(|tab| *tab == self.label) {
-            Some(place) => TAB_KEYS[place].0,
-            None => self.keys,
-        }
+        tab_keys(self.label).map_or(self.keys, |(keys, _)| keys)
     }
 
     fn default_mac_keys(&self) -> Option<&'static str> {
-        match TAB_PLACES.get().iter().position(|tab| *tab == self.label) {
-            Some(place) => Some(TAB_KEYS[place].1),
-            None => self.mac_keys,
-        }
+        tab_keys(self.label).map_or(self.mac_keys, |(_, mac_keys)| Some(mac_keys))
     }
 
     pub fn keys_for_platform(&self) -> &'static str {
@@ -433,7 +510,9 @@ impl Shortcut {
     pub fn current_keys(&self) -> Option<Cow<'static, str>> {
         match custom_keys(self.label) {
             Some(keys) => (!keys.is_empty()).then_some(Cow::Owned(keys)),
-            None => Some(Cow::Borrowed(self.keys_for_platform())),
+            None => Some(self.keys_for_platform())
+                .filter(|keys| !keys.is_empty() && !super::custom_keys::taken(self, keys))
+                .map(Cow::Borrowed),
         }
     }
 
@@ -450,15 +529,36 @@ impl Shortcut {
             .chain(linux_keys)
             .filter(|(label, _)| *label == self.label)
             .map(|(_, alternate)| *alternate);
+        let mac_keys = self
+            .default_mac_keys()
+            .filter(|_| cfg!(target_os = "macos"));
+        let as_sent = [Some(self.default_keys()), mac_keys]
+            .into_iter()
+            .flatten()
+            .filter(|_| ENGLISH_KEYBOARD.get() && self.binds_symbols())
+            .filter_map(as_sent);
         [self.default_keys()]
             .into_iter()
             .chain(alternates)
-            .chain(
-                self.default_mac_keys()
-                    .filter(|_| cfg!(target_os = "macos")),
-            )
+            .chain(mac_keys)
             .map(Cow::Borrowed)
+            .chain(as_sent.map(Cow::Owned))
             .collect()
+    }
+
+    /// The zoom of shared content has its own symbols on Linux and Cmd+Option on a Mac, where
+    /// Option with a symbol types a character.
+    fn binds_symbols(&self) -> bool {
+        self.group != Group::Calls
+    }
+
+    /// Whether typing goes before `keys` on a Mac: they type a character, and Teams has other keys
+    /// for this shortcut there. The user's own keys and those of Teams go before typing, as in
+    /// Teams.
+    pub fn yields_to_typing(&self, keys: &str) -> bool {
+        custom_keys(self.label).is_none()
+            && (self.default_mac_keys()).is_some_and(|mac_keys| mac_keys != keys)
+            && types_a_character(keys)
     }
 
     /// Every key and context this shortcut is bound to, in binding order.
@@ -477,20 +577,52 @@ impl Shortcut {
             Scope::Composer => &[Some(COMPOSER_CONTEXT)],
             Scope::MeetingForm => &[Some(MEETING_FORM_CONTEXT)],
         };
+        // Keys the user gave to another shortcut stay there, also when a new version has them here.
         self.bound_keys()
             .into_iter()
+            .filter(|keys| !keys.is_empty())
+            .filter(|keys| as_pressed || !super::custom_keys::taken(self, keys))
             .flat_map(|keys| {
-                contexts_for(&keys, contexts, cfg!(target_os = "macos"))
-                    .into_iter()
-                    .map(move |context| LayoutBinding {
-                        keys: keys.clone(),
-                        context,
-                        action: self.action,
-                        as_pressed,
-                    })
+                let mac = cfg!(target_os = "macos");
+                let contexts = if mac && self.yields_to_typing(&keys) {
+                    vec![Some(if self.scope == Scope::Composer {
+                        "Composer && !Input"
+                    } else {
+                        OUTSIDE_TEXT_FIELD_CONTEXT
+                    })]
+                } else {
+                    contexts_for(&keys, contexts, mac)
+                };
+                contexts.into_iter().map(move |context| LayoutBinding {
+                    keys: keys.clone(),
+                    context,
+                    action: self.action,
+                    as_pressed,
+                })
             })
             .collect()
     }
+}
+
+/// Pairs that Teams puts on the same keys on a Mac: the first one acts while a call rings, the
+/// second one otherwise.
+const SHARED_KEYS: &[(&str, &str)] = &[
+    ("Accept audio call", "Start a video call in this chat"),
+    ("Accept video call", "Toggle live captions"),
+];
+
+pub fn may_share_keys(first: &Shortcut, second: &Shortcut) -> bool {
+    SHARED_KEYS.contains(&(first.label, second.label))
+        || SHARED_KEYS.contains(&(second.label, first.label))
+}
+
+/// Whether `keys` are Option with a character, which types another one on a Mac: Option+Shift+A
+/// is Å.
+fn types_a_character(keys: &str) -> bool {
+    Keystroke::parse(keys).is_ok_and(|pressed| {
+        let held = pressed.modifiers;
+        held.alt && !held.control && !held.platform && pressed.key.chars().count() == 1
+    })
 }
 
 /// On macOS a text field keeps `MAC_TEXT_FIELD_KEYS`: those bind only outside text fields. An
@@ -601,10 +733,39 @@ fn sources_in(scopes: &[Scope]) -> Vec<LayoutBinding> {
         .iter()
         .filter(|shortcut| scopes.contains(&shortcut.scope))
         .flat_map(Shortcut::sources)
+        .chain(app_sources(scopes))
         .collect()
 }
 
+fn app_sources(scopes: &[Scope]) -> Vec<LayoutBinding> {
+    if !scopes.contains(&Scope::GlobalOverTextFields) {
+        return Vec::new();
+    }
+    let places = TAB_PLACES.with_borrow(Vec::clone);
+    let apps = (places.iter().zip(TAB_KEYS).zip(OPEN_APP)).filter(|((tab, _), _)| tab.is_none());
+    apps.flat_map(|((_, (keys, mac_keys)), action)| {
+        let mac = cfg!(target_os = "macos").then_some(mac_keys);
+        [Some(keys), mac]
+            .into_iter()
+            .flatten()
+            .map(move |keys| (keys, action))
+    })
+    .filter(|(keys, _)| !super::custom_keys::given(keys))
+    .flat_map(|(keys, action)| {
+        [None, Some(TEXT_FIELD_CONTEXT)].map(|context| LayoutBinding {
+            keys: keys.into(),
+            context,
+            action,
+            as_pressed: false,
+        })
+    })
+    .collect()
+}
+
 pub fn bind_scopes(cx: &mut App, scopes: &[Scope]) {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        read_layout(cx);
+    }
     cx.default_global::<BoundScopes>().0.push(scopes.to_vec());
     keyboard_layout::bind(cx, sources_in(scopes));
 }
@@ -634,9 +795,44 @@ pub fn shortcuts_in(group: Group) -> impl Iterator<Item = &'static Shortcut> {
         .filter(move |shortcut| shortcut.group == group)
 }
 
+/// For tests, which have no real keyboard layout.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_english_keyboard(english: bool, cx: &mut App) {
+    ENGLISH_KEYBOARD.set(english);
+    bind_again(cx);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{OUTSIDE_TEXT_FIELD_CONTEXT, TEXT_FIELD_CONTEXT, contexts_for};
+    use super::{
+        OUTSIDE_TEXT_FIELD_CONTEXT, TEXT_FIELD_CONTEXT, as_sent, contexts_for, is_english,
+    };
+
+    #[test]
+    fn shifted_digits_become_the_symbols_of_an_english_keyboard() {
+        assert_eq!(as_sent("ctrl-shift-7").as_deref(), Some("ctrl-&"));
+        assert_eq!(as_sent("alt-shift-1").as_deref(), Some("alt-!"));
+        assert_eq!(as_sent("ctrl-shift-=").as_deref(), Some("ctrl-+"));
+        for unchanged in ["ctrl-1", "ctrl-shift-a", "ctrl-shift-tab", "f11"] {
+            assert_eq!(as_sent(unchanged), None, "{unchanged}");
+        }
+        for layout in [
+            "English (US)",
+            "com.apple.keylayout.US",
+            "com.apple.keylayout.ABC",
+        ] {
+            assert!(is_english(layout), "{layout}");
+        }
+        for layout in [
+            "French",
+            "English (programmer Dvorak)",
+            "German",
+            "com.apple.keylayout.French",
+            "com.apple.keylayout.ABC-AZERTY",
+        ] {
+            assert!(!is_english(layout), "{layout}");
+        }
+    }
 
     #[test]
     fn mac_text_field_keys_bind_only_outside_text_fields_on_macos() {

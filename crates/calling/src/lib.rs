@@ -21,8 +21,10 @@ mod camera_pipewire_linux;
 pub mod candidates;
 pub mod captions;
 pub mod capture;
+pub mod clip_recording;
 mod co_organizers;
 pub mod composite;
+pub mod content_camera;
 pub mod control;
 pub mod data_channel;
 pub mod device_watch;
@@ -35,8 +37,10 @@ pub mod engine;
 pub mod error;
 pub mod framing;
 pub mod gpu_compositor;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod gpu_effects;
+pub mod green_room;
+pub mod green_screen;
 pub mod health;
 pub mod hold;
 pub mod host_load;
@@ -53,6 +57,7 @@ pub mod matte;
 #[cfg(windows)]
 mod mic_windows;
 pub mod motion;
+mod mp4;
 pub mod notices;
 #[cfg(windows)]
 pub use loopback_windows::start_process_capture;
@@ -60,6 +65,8 @@ pub use loopback_windows::start_process_capture;
 pub use mic_windows::probe_effects;
 pub mod gain_stage;
 mod incoming_noise;
+pub mod interpretation;
+mod interpreters;
 pub mod meeting;
 pub mod meeting_options;
 pub mod meeting_timer;
@@ -69,10 +76,12 @@ pub mod mic_processing;
 mod mic_warm;
 pub mod mixer;
 pub mod mute;
+pub mod nearby_rooms;
 pub mod noise_stage;
 pub mod organizer;
 pub mod outcome;
 pub mod pcm;
+pub mod presenter_mode;
 pub mod push;
 pub mod reaction;
 pub mod recording;
@@ -89,9 +98,9 @@ mod share_app;
 pub mod signaling;
 pub mod software_audio;
 pub mod sound_capture;
-pub mod standout;
 pub mod state;
 pub mod timeline;
+pub mod together;
 pub mod transfer;
 pub mod trouter_events;
 mod urgent;
@@ -126,6 +135,7 @@ pub use captions::{
     CaptionEntry, CaptionState, LanguageDetection, SPOKEN_LANGUAGES, spoken_language,
 };
 pub use co_organizers::{CoOrganizers, OptionPerson};
+pub use content_camera::{ContentCamera, ContentLook, open_content_camera};
 pub use control::{
     CallCommand, CallControl, CallHandle, CallUpdate, MicStatus, Progress, call_channel,
 };
@@ -135,9 +145,12 @@ pub use effects::CameraEffects;
 pub use end::EndKind;
 pub use engine::{CallEngine, EngineConfig, EngineEvent, IncomingRing};
 pub use error::{Error, Result};
+pub use green_room::GreenRoom;
 pub use health::{CallHealth, HealthSample, Limitation, NetworkLevel, TransportDetails};
 pub use hold::HoldState;
 pub use incoming_noise::set_incoming_noise_suppression;
+pub use interpretation::{Interpretation, LanguageGroup};
+pub use interpreters::{InterpreterGroup, Interpreters};
 pub use level::SpeakingDetector;
 pub use meeting_options::{LabelChoice, LabelPick, MeetingOptions, OptionPicks, OptionWrite};
 pub use meeting_timer::{
@@ -147,6 +160,7 @@ pub use meeting_timer::{
 pub use mic_processing::{ApmConfig, MicSettings, NoiseMode};
 pub use mute::MuteCommand;
 pub use organizer::{MeetingCapability, Modality, RecorderOption, modality_allowed};
+pub use presenter_mode::PresenterMode;
 pub use push::Caller;
 pub use reaction::{Reaction, ReactionEvent};
 pub use recording::{RecordingKind, StopScope};
@@ -165,4 +179,4 @@ pub use video_frame::{
 pub use video_layout::{TileDetail, VideoWant};
 pub use video_quality::VideoQuality;
 pub use video_send::VideoMode;
-pub use whiteboard::ContentShare;
+pub use whiteboard::{ContentShare, StageApp};

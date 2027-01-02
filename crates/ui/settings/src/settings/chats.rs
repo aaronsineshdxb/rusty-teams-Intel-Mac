@@ -1,3 +1,4 @@
+use app_ui_kit::spoken::SpokenControl as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -50,7 +51,11 @@ fn labeled_choices<T: PartialEq + Copy + 'static>(
         .collect()
 }
 
-fn quick_view_row(app: &Entity<AppState>, view: QuickView, current: QuickViewDisplay) -> Div {
+fn quick_view_row(
+    app: &Entity<AppState>,
+    view: QuickView,
+    current: QuickViewDisplay,
+) -> Stateful<Div> {
     let (id, detail) = match view {
         QuickView::Mentions => ("settings-quick-mentions", "settings.chats.quick_mentions"),
         QuickView::Drafts => ("settings-quick-drafts", "settings.chats.quick_drafts"),
@@ -76,7 +81,7 @@ fn quick_view_row(app: &Entity<AppState>, view: QuickView, current: QuickViewDis
     )
 }
 
-fn status_icons_row(app: &Entity<AppState>, current: StatusIcons) -> Div {
+fn status_icons_row(app: &Entity<AppState>, current: StatusIcons) -> Stateful<Div> {
     control_row(
         tr("settings.chats.status_icons"),
         tr("settings.chats.status_icons_detail"),
@@ -118,7 +123,7 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             theme::text_muted(),
             enabled,
         )
-        .on_click(move |_, _, cx| {
+        .on_press(move |_, _, cx| {
             app.update(cx, |state, cx| {
                 state.set_chat_section(section, !enabled, cx)
             })
@@ -175,7 +180,7 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
                 theme::text_muted(),
                 message_previews,
             )
-            .on_click(move |_, _, cx| {
+            .on_press(move |_, _, cx| {
                 previews_app.update(cx, |state, cx| {
                     state.set_chat_section(ChatSection::MessagePreviews, !message_previews, cx)
                 })
@@ -219,6 +224,23 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             settings.enter_key,
             ChatSettingChange::EnterKey,
         ))
+        .when(state.has_suggested_replies(), |panel| {
+            let (app, shown) = (app.clone(), settings.suggested_replies);
+            panel.child(
+                toggle_row(
+                    "settings-suggested-replies",
+                    tr("conversation.suggested_replies"),
+                    tr("settings.chats.suggested_replies_detail"),
+                    theme::text_muted(),
+                    shown,
+                )
+                .on_press(move |_, _, cx| {
+                    app.update(cx, |state, cx| {
+                        state.save_chat_setting(ChatSettingChange::SuggestedReplies(!shown), cx)
+                    })
+                }),
+            )
+        })
         .child(
             toggle_row(
                 "settings-markdown",
@@ -227,7 +249,7 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
                 theme::text_muted(),
                 markdown_mode,
             )
-            .on_click(move |_, _, cx| {
+            .on_press(move |_, _, cx| {
                 markdown_app.update(cx, |state, cx| state.set_markdown_mode(!markdown_mode, cx))
             }),
         )
@@ -239,7 +261,7 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
                 theme::text_muted(),
                 actions_on_right_click,
             )
-            .on_click(move |_, _, cx| {
+            .on_press(move |_, _, cx| {
                 actions_app.update(cx, |state, cx| {
                     state.set_actions_on_right_click(!actions_on_right_click, cx)
                 })

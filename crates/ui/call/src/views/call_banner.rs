@@ -2,6 +2,7 @@
 //! small window, beside a wide chat or in another language, they go on in the next line.
 
 use app_ui_kit::spoken::SpokenControl as _;
+use calling::MeetingRole;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
@@ -9,15 +10,18 @@ use gpui_kit::*;
 use super::call_health::dark_text;
 use super::call_organizer::pill;
 use super::call_record::open_captions_settings;
+use super::confirm_meeting_action::{MeetingAction, confirm_meeting_action};
+use super::rename_self::RENAME_LEARN_MORE;
 use super::widgets::symbol;
 use crate::app_state::AppState;
-use crate::call::CallModel;
+use crate::call::{CallModel, RenameNews};
 use crate::i18n::{tr, tr_with};
 use crate::theme;
 
 pub const SPEAKER_BANNER_TAG: &str = "call-speaker-banner";
 pub const SPOTLIGHT_STARTED_TAG: &str = "call-spotlight-started";
 pub const SPOTLIGHT_ENDED_TAG: &str = "call-spotlight-ended";
+pub const ROLE_BANNER_TAG: &str = "call-role-banner";
 const HEIGHT: f32 = 40.;
 /// Only counts once the banner has several lines.
 const PADDING_Y: f32 = 4.;
@@ -186,6 +190,77 @@ pub(super) fn spotlight_banner(model: &CallModel) -> Option<AnyElement> {
         .child(banner_text(tr(text)))
         .into_any_element()
     })
+}
+
+pub(super) fn green_room_banner(app: &Entity<AppState>, model: &CallModel) -> Option<AnyElement> {
+    if !model.can_start_meeting() {
+        return None;
+    }
+    let starting = model.green_room.is_starting();
+    let app = app.clone();
+    let start = pill("call-start-meeting", tr("calls.chrome.start_meeting"), true);
+    // It stays while the server answers, so the keyboard does not lose its place.
+    let start = if starting {
+        start.opacity(0.5).on_press_nothing()
+    } else {
+        start.on_press(move |_, window, cx| {
+            confirm_meeting_action(&app, MeetingAction::Start, window, cx);
+        })
+    };
+    let text = if starting {
+        "calls.chrome.starting_meeting"
+    } else {
+        "calls.chrome.green_room"
+    };
+    let banner = call_banner("call-green-room-banner", theme::amber(), dark_text())
+        .child(banner_text(tr(text)).aria_live_polite())
+        .child(banner_buttons().child(start));
+    Some(banner.into_any_element())
+}
+
+pub(super) fn role_banner(model: &CallModel) -> Option<AnyElement> {
+    let text = match model.role_alert.shown()? {
+        MeetingRole::Organizer => "calls.notice.role_organizer",
+        MeetingRole::Presenter => "calls.notice.role_presenter",
+        MeetingRole::Attendee => "calls.notice.role_attendee",
+    };
+    let banner = call_banner(ROLE_BANNER_TAG, theme::surface_raised(), theme::text())
+        .debug_selector(|| ROLE_BANNER_TAG.into())
+        .child(banner_text(tr(text)));
+    Some(banner.into_any_element())
+}
+
+pub(super) fn rename_banner(app: &Entity<AppState>, model: &CallModel) -> Option<AnyElement> {
+    let (title, note) = match model.rename_alert.shown()? {
+        RenameNews::Allowed => (
+            "calls.organizer.rename_allowed",
+            "calls.organizer.rename_allowed_note",
+        ),
+        RenameNews::Used => (
+            "calls.organizer.renamed_someone",
+            "calls.organizer.renamed_someone_note",
+        ),
+    };
+    let app = app.clone();
+    let banner = call_banner("call-rename-banner", theme::amber(), dark_text())
+        .child(banner_text(format!("{} - {}", tr(title), tr(note))))
+        .child(
+            banner_buttons()
+                .child(
+                    pill(
+                        "call-rename-learn-more",
+                        tr("calls.organizer.rename_learn_more"),
+                        false,
+                    )
+                    .on_press(|_, _, cx| {
+                        app_ui_kit::render::hooks::open_link(RENAME_LEARN_MORE, cx)
+                    }),
+                )
+                .child(close_button("call-rename-close").on_press(move |_, _, cx| {
+                    app.update(cx, |state, cx| state.close_call_rename_alert(cx))
+                })),
+        );
+    Some(banner.into_any_element())
 }
 
 pub(super) fn lower_hand_banner(app: &Entity<AppState>, model: &CallModel) -> Option<AnyElement> {

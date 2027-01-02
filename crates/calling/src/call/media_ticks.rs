@@ -37,6 +37,7 @@ pub(super) async fn on_stats(
         control.send(CallUpdate::Notice(CAMERA_EFFECTS_FAILED_NOTICE.into()));
     }
     commands::retry_share_continue(s, options, live, control, timeline);
+    s.local_video.repeat_frozen_share();
     let stats_started = std::time::Instant::now();
     let speaking =
         active_speakers::speaking_sources(&active_speakers::audio_sources(&s.current.peer));
@@ -106,6 +107,25 @@ pub(super) async fn on_stats(
             "first remote audio",
             format!("received, {} packet(s) in", snapshot.inbound_packets),
         );
+    }
+    if (s.group_request.as_ref())
+        .is_some_and(|request| request.is_overdue(std::time::Instant::now()))
+    {
+        timeline.record("language group failed", "no answer");
+        super::signaling_loop::take_language_back(s, control);
+    }
+    if s.green_room.take_overdue(std::time::Instant::now()) {
+        timeline.record("meeting start failed", "no answer");
+        control.send(CallUpdate::GreenRoom(s.green_room.clone()));
+        control.send(CallUpdate::Notice(START_MEETING_FAILED_NOTICE.into()));
+    }
+    if let Some(request) = s
+        .rename_request
+        .take_if(|request| request.is_overdue(std::time::Instant::now()))
+        && s.roster.chosen_name(&s.own_mri) != request.name
+    {
+        timeline.record("rename failed", "no answer");
+        control.send(CallUpdate::Notice(RENAME_FAILED_NOTICE.into()));
     }
     if s.caption_deadline
         .is_some_and(|deadline| Instant::now() >= deadline)

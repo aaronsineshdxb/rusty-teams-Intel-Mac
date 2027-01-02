@@ -332,6 +332,20 @@ pub fn add_files(record: &mut MessageRecord, files: &[graph::FileReference]) {
     }
 }
 
+/// Takes these files out of a stored message, before Teams answers.
+pub fn remove_files(record: &mut MessageRecord, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut listed = attachments(record);
+    listed.retain(|attachment| {
+        !(attachment.is_file() && attachment.id.as_ref().is_some_and(|id| ids.contains(id)))
+    });
+    if let Ok(json) = serde_json::to_string(&listed) {
+        record.attachments_json = json;
+    }
+}
+
 pub fn attachments(record: &MessageRecord) -> Vec<AttachmentInfo> {
     if matches!(record.attachments_json.trim(), "" | "[]") {
         return Vec::new();
@@ -525,6 +539,42 @@ pub struct EditPreserved {
 }
 
 impl EditPreserved {
+    /// The pictures and clips an edit keeps, each with its element for the edited text.
+    pub fn pictures(&self) -> Vec<(ImageRef, String)> {
+        (self.media.iter())
+            .filter_map(|media| {
+                let html = media.html.strip_prefix("<p>")?.strip_suffix("</p>")?;
+                // What reads the text later takes the first `>` for the end of the tag.
+                let html = match html
+                    .strip_prefix("<img")
+                    .and_then(|tag| tag.strip_suffix('>'))
+                {
+                    Some(tag) => {
+                        format!("<img{}>", tag.replace('<', "&lt;").replace('>', "&gt;"))
+                    }
+                    None => html.to_owned(),
+                };
+                Some((media_picture(media)?, html))
+            })
+            .collect()
+    }
+
+    /// Takes out the pictures and clips with these URLs, as [`Self::pictures`] names them.
+    /// A sync during the edit can give the same picture another URL.
+    pub fn remove_pictures(&mut self, urls: &[String]) {
+        if !urls.is_empty() {
+            let gone: Vec<String> = urls.iter().map(|url| picture_identity(url)).collect();
+            self.media.retain(|media| {
+                media_picture(media)
+                    .is_none_or(|picture| !gone.contains(&picture_identity(&picture.url)))
+            });
+        }
+    }
+
+    pub fn remove_files(&mut self, ids: &[String]) {
+        self.files.retain(|file| !ids.contains(&file.attachment_id));
+    }
+
     /// The edited text with the pictures and clips back at their lines.
     pub fn with_media(&self, text_html: &str) -> String {
         with_media(text_html, &self.media)
@@ -578,6 +628,28 @@ fn restore_cached_sender_name(attachment: &mut AttachmentInfo) {
         return;
     }
     *content = reference.to_string();
+}
+
+/// The Teams object behind a picture, which its Graph link and each of its views share, or else
+/// the URL.
+fn picture_identity(url: &str) -> String {
+    let url = chatsvc::hosted_content_image_url(url).unwrap_or_else(|| url.to_owned());
+    if chatsvc::is_ams_image_url(&url)
+        && let Some((_, object)) = url.split_once("/objects/")
+        && let Some(id) = object.split('/').next().filter(|id| !id.is_empty())
+    {
+        return id.to_owned();
+    }
+    url
+}
+
+fn media_picture(media: &PlacedMedia) -> Option<ImageRef> {
+    images(&MessageRecord {
+        body_html: media.html.clone(),
+        ..MessageRecord::default()
+    })
+    .into_iter()
+    .next()
 }
 
 /// Inline replies, pictures, video clips and attachments outside the editable text.
@@ -1037,12 +1109,7 @@ pub fn linked_message_spans_with(
     forward_header: &dyn Fn(&ForwardInfo) -> ForwardHeader,
 ) -> Vec<Span> {
     let infos = mentions(record);
-    let html = inline_forwards(
-        record,
-        with_inline_quotes(record, quoted_text),
-        forward_header,
-    );
-    let mut spans = html_to_spans(&html);
+    let mut spans = html_to_spans(&message_html(record, quoted_text, forward_header));
     merge_split_mentions(&mut spans, &infos);
     link_user_mentions(&mut spans, &infos);
     spans
@@ -1148,6 +1215,19 @@ fn spans_with_mentions(record: &MessageRecord, infos: &[MentionInfo]) -> Vec<Spa
     let mut spans = html_to_spans(&with_inline_quotes(record, &|_| None));
     merge_split_mentions(&mut spans, infos);
     spans
+}
+
+/// The body with its quotes and forwards in place of their attachment tags.
+pub fn message_html(
+    record: &MessageRecord,
+    quoted_text: &dyn Fn(&str) -> Option<String>,
+    forward_header: &dyn Fn(&ForwardInfo) -> ForwardHeader,
+) -> String {
+    inline_forwards(
+        record,
+        with_inline_quotes(record, quoted_text),
+        forward_header,
+    )
 }
 
 fn has_inline_reply_quote(html: &str, message_id: &str) -> bool {
@@ -1363,6 +1443,24 @@ mod tests {
         })
         .unwrap()
         .sender_name
+    }
+
+    #[test]
+    fn a_picture_is_known_by_its_graph_link_and_its_teams_link() {
+        use base64::Engine as _;
+        let view = |view: &str| format!("https://eu-api.asm.skype.com/v1/objects/0-a/views/{view}");
+        let id = base64::engine::general_purpose::STANDARD
+            .encode(format!("id=x,type=1,url={}", view("imgpsh_fullsize")));
+        let graph = format!(
+            "https://graph.microsoft.com/v1.0/chats/c/messages/1/hostedContents/{id}/$value"
+        );
+        let body = format!(r#"<p><img src="{graph}"></p>"#);
+        let mut preserved = edit_preserved(&record(&body, "[]"));
+        preserved
+            .remove_pictures(&["https://eu-api.asm.skype.com/v1/objects/0-b/views/imgo".into()]);
+        assert_eq!(preserved.media.len(), 1);
+        preserved.remove_pictures(&[view("imgo")]);
+        assert!(preserved.media.is_empty());
     }
 
     #[test]

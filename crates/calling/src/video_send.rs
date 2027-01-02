@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libwebrtc::media_stream_track::MediaStreamTrack;
 use libwebrtc::peer_connection_factory::PeerConnectionFactory;
@@ -10,7 +10,7 @@ use libwebrtc::rtp_sender::RtpSender;
 #[cfg(any(target_os = "linux", windows))]
 use libwebrtc::rtp_sender::VideoEncoderBackend;
 use libwebrtc::rtp_transceiver::{RtpTransceiver, RtpTransceiverDirection};
-use libwebrtc::video_frame::{I420Buffer, VideoBuffer as _, VideoFrame, VideoRotation};
+use libwebrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_track::RtcVideoTrack;
@@ -30,6 +30,7 @@ use crate::devices::DeviceChoice;
 use crate::effects::CameraEffects;
 use crate::error::{Error, Result};
 use crate::notices::{CAMERA_STOPPED_NOTICE, SCREEN_SHARE_STOPPED_NOTICE, notice_with_detail};
+use crate::presenter_mode::{PresenterMode, PresenterOverlay};
 use crate::running_camera::RunningCamera;
 use crate::screen::{
     PortalFollowUp, ScreenFrame, ShareKind, ShareSource, start_portal_capture_frames,
@@ -38,7 +39,6 @@ use crate::screen::{
 use crate::send_control::{
     EncoderLimits, LayerPlan, SendLimit, encoder_limits, keyframe_rids, largest_max_fs, plan_layers,
 };
-use crate::standout::StandoutOverlay;
 use crate::timeline::Timeline;
 use crate::urgent::{FrameStop, Urgent};
 use crate::video_frame::{
@@ -91,13 +91,29 @@ impl VideoMode {
     }
 }
 
+/// How often the last picture of a paused share goes out again, so somebody who joins sees it.
+const PAUSED_SHARE_REPEAT: Duration = Duration::from_secs(1);
+
+/// A share the user paused: the others keep the last picture, nothing newer leaves the computer.
+#[derive(Default)]
+struct ShareFreeze {
+    frozen: bool,
+    last: Option<ScreenFrame>,
+    repeated: Option<Instant>,
+}
+
+fn lock(freeze: &Mutex<ShareFreeze>) -> MutexGuard<'_, ShareFreeze> {
+    freeze.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Where a captured frame goes: the encoder source and, for the self view, the UI hub.
 pub struct LocalSink {
+    freeze: Option<Arc<Mutex<ShareFreeze>>>,
     camera_generation: Option<u64>,
     source: NativeVideoSource,
     self_view: Option<(Arc<VideoHub>, VideoKey, FrameGate)>,
     mirror: Option<Arc<BlurSettings>>,
-    standout: Option<StandoutOverlay>,
+    presenter: Option<PresenterOverlay>,
     frame_size: Option<Arc<AtomicU64>>,
     closed: Arc<AtomicBool>,
 }
@@ -116,14 +132,20 @@ impl LocalSink {
             (hub, key, FrameGate::new(fps))
         });
         LocalSink {
+            freeze: None,
             camera_generation,
             source,
             self_view,
             mirror: None,
-            standout: None,
+            presenter: None,
             frame_size: None,
             closed: Arc::default(),
         }
+    }
+
+    fn frozen_by(mut self, freeze: Arc<Mutex<ShareFreeze>>) -> Self {
+        self.freeze = Some(freeze);
+        self
     }
 
     pub fn reporting_size(mut self, frame_size: Arc<AtomicU64>) -> Self {
@@ -136,8 +158,8 @@ impl LocalSink {
         self
     }
 
-    pub fn with_standout(mut self, settings: Arc<BlurSettings>) -> Self {
-        self.standout = Some(StandoutOverlay::new(settings));
+    pub fn with_presenter(mut self, settings: Arc<BlurSettings>) -> Self {
+        self.presenter = Some(PresenterOverlay::new(settings));
         self
     }
 
@@ -145,7 +167,12 @@ impl LocalSink {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        let buffer = match &mut self.standout {
+        let freeze = self.freeze.clone();
+        let mut freeze = freeze.as_ref().map(|freeze| lock(freeze));
+        if freeze.as_ref().is_some_and(|freeze| freeze.frozen) {
+            return;
+        }
+        let buffer = match &mut self.presenter {
             Some(overlay) => overlay.apply(buffer),
             None => buffer,
         };
@@ -155,12 +182,12 @@ impl LocalSink {
                 Ordering::Relaxed,
             );
         }
-        let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
-        frame.timestamp_us = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_micros() as i64);
+        let frame = frame_of_now(buffer);
         self.source.capture_frame(&frame);
         let Some((hub, key, gate)) = &mut self.self_view else {
+            if let Some(freeze) = &mut freeze {
+                freeze.last = Some(ScreenFrame::I420(frame.buffer));
+            }
             return;
         };
         if *key == VideoKey::LocalCamera && !hub.self_view_enabled() {
@@ -189,13 +216,17 @@ impl LocalSink {
             #[cfg(target_os = "linux")]
             ScreenFrame::Native(native) => {
                 if self
-                    .standout
+                    .presenter
                     .as_ref()
-                    .is_some_and(StandoutOverlay::is_active)
+                    .is_some_and(PresenterOverlay::is_active)
                 {
                     if let Some(i420) = native.try_to_i420() {
                         self.push(i420);
                     }
+                    return;
+                }
+                let mut freeze = self.freeze.as_ref().map(|freeze| lock(freeze));
+                if freeze.as_ref().is_some_and(|freeze| freeze.frozen) {
                     return;
                 }
                 if let Some(frame_size) = &self.frame_size {
@@ -204,14 +235,22 @@ impl LocalSink {
                         Ordering::Relaxed,
                     );
                 }
-                let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, native);
-                frame.timestamp_us = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_micros() as i64);
+                let frame = frame_of_now(native);
                 self.source.capture_frame(&frame);
+                if let Some(freeze) = &mut freeze {
+                    freeze.last = Some(ScreenFrame::Native(frame.buffer));
+                }
             }
         }
     }
+}
+
+fn frame_of_now<T: AsRef<dyn VideoBuffer>>(buffer: T) -> VideoFrame<T> {
+    let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+    frame.timestamp_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_micros() as i64);
+    frame
 }
 
 fn pack_size(width: u32, height: u32) -> u64 {
@@ -313,6 +352,7 @@ pub struct LocalVideo {
     blur: Arc<BlurSettings>,
     share_fps: Arc<AtomicU32>,
     camera_preview: bool,
+    camera_sink_closed: Arc<AtomicBool>,
     preview_binding: Option<CameraBinding>,
     quality: VideoQuality,
     camera_stats: Arc<CameraCaptureStats>,
@@ -330,12 +370,14 @@ pub struct LocalVideo {
     share_paused: bool,
     /// The share should send again after a pause, but libwebrtc refused.
     share_continue_refused: bool,
+    /// The user's own pause. Every capture gets a new one, so another source starts unpaused.
+    share_freeze: Arc<Mutex<ShareFreeze>>,
     camera_bitrate_cap: Option<u64>,
     /// The saved camera choice the call report already named as missing.
-    missing_camera_reported: Arc<std::sync::Mutex<Option<DeviceChoice>>>,
+    missing_camera_reported: Arc<Mutex<Option<DeviceChoice>>>,
     /// The camera the running capture thread resolved to, once it listed
     /// the cameras. Each capture gets its own slot.
-    camera_target: Arc<std::sync::Mutex<Option<DeviceChoice>>>,
+    camera_target: Arc<Mutex<Option<DeviceChoice>>>,
     urgent: Option<Arc<Urgent>>,
 }
 
@@ -359,6 +401,7 @@ impl LocalVideo {
             blur: Arc::new(BlurSettings::default()),
             share_fps: Arc::new(AtomicU32::new(SCREEN_SHARE_FPS)),
             camera_preview: false,
+            camera_sink_closed: Arc::default(),
             preview_binding: None,
             quality: VideoQuality::default(),
             camera_stats: CameraCaptureStats::new(),
@@ -370,6 +413,7 @@ impl LocalVideo {
             share_parameters_pending: false,
             share_paused: false,
             share_continue_refused: false,
+            share_freeze: Arc::default(),
             camera_bitrate_cap: None,
             missing_camera_reported: Arc::default(),
             camera_target: Arc::default(),
@@ -433,8 +477,8 @@ impl LocalVideo {
         }
     }
 
-    pub fn set_standout(&self, standout: bool) {
-        self.blur.set_standout(standout);
+    pub fn set_presenter_mode(&self, mode: PresenterMode) {
+        self.blur.set_presenter_mode(mode);
     }
 
     fn share_fps_limit(&self) -> f64 {
@@ -691,6 +735,10 @@ impl LocalVideo {
         self.blur.set_background(enabled, picture);
     }
 
+    pub fn set_light_blur(&self, light: bool) {
+        self.blur.set_light_blur(light);
+    }
+
     pub fn set_effects(&self, effects: CameraEffects) {
         self.blur.set_effects(effects);
     }
@@ -725,14 +773,14 @@ impl LocalVideo {
         let effects = self.blur.effects();
         let flag = |on: bool| if on { "on" } else { "off" };
         format!(
-            "blur={} compose={} standout={} framing={} brightness={} soft_focus={}",
+            "blur={} compose={} presenter={} framing={} brightness={} soft_focus={}",
             flag(self.blur.enabled()),
             if self.blur.composed_on_gpu() {
                 "gpu"
             } else {
                 "cpu"
             },
-            flag(self.blur.standout()),
+            self.blur.presenter_mode().name(),
             flag(effects.auto_framing),
             flag(effects.adjust_brightness),
             flag(effects.soft_focus)
@@ -951,6 +999,11 @@ impl LocalVideo {
         )));
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_portal_share_for_test(&mut self) {
+        self.portal_armed = false;
+    }
+
     /// A share the far side may be told about in offers and answers. An open
     /// picker already holds the capture, so `sharing()` alone is too early.
     pub fn share_live(&self) -> bool {
@@ -1081,6 +1134,44 @@ impl LocalVideo {
             self.renew_share_limits();
         }
         Ok(live)
+    }
+
+    /// Keeps the others on the last picture. Returns whether that changed a live share.
+    pub fn freeze_share(&mut self, frozen: bool) -> bool {
+        if !self.share_live() {
+            return false;
+        }
+        let mut freeze = lock(&self.share_freeze);
+        freeze.repeated = None;
+        std::mem::replace(&mut freeze.frozen, frozen) != frozen
+    }
+
+    pub fn share_frozen(&self) -> bool {
+        self.share_live() && lock(&self.share_freeze).frozen
+    }
+
+    pub fn repeat_frozen_share(&self) {
+        let mut freeze = lock(&self.share_freeze);
+        let due = freeze
+            .repeated
+            .is_none_or(|repeated| repeated.elapsed() >= PAUSED_SHARE_REPEAT);
+        if !freeze.frozen || !due {
+            return;
+        }
+        freeze.repeated = Some(Instant::now());
+        freeze.last = freeze.last.take().map(|last| match last {
+            ScreenFrame::I420(buffer) => {
+                let frame = frame_of_now(buffer);
+                self.screen.source.capture_frame(&frame);
+                ScreenFrame::I420(frame.buffer)
+            }
+            #[cfg(target_os = "linux")]
+            ScreenFrame::Native(buffer) => {
+                let frame = frame_of_now(buffer);
+                self.screen.source.capture_frame(&frame);
+                ScreenFrame::Native(frame.buffer)
+            }
+        });
     }
 
     /// Every layer is on after a pause, so the limits have to go on again.
@@ -1241,12 +1332,14 @@ impl LocalVideo {
     /// Local share frames go to the encoder; only pattern/test mode publishes
     /// unused `VideoKey::LocalScreen` self-view pictures so real sharing avoids
     /// 1080p `I420ToARGB` churn and preserves zero-copy DMA-BUF delivery.
-    fn screen_sink(&self) -> LocalSink {
+    fn screen_sink(&mut self) -> LocalSink {
+        self.share_freeze = Arc::default();
         let self_view =
             (self.mode == VideoMode::Pattern).then(|| (self.hub.clone(), VideoKey::LocalScreen));
         LocalSink::new(self.screen.source.clone(), self_view)
-            .with_standout(self.blur.clone())
+            .with_presenter(self.blur.clone())
             .reporting_size(self.screen.frame_size.clone())
+            .frozen_by(self.share_freeze.clone())
     }
 
     /// A capture thread that was replaced meanwhile must not switch off its successor.
@@ -1305,6 +1398,7 @@ impl LocalVideo {
         if !self.is_available() {
             return Err(Error::Webrtc("video is switched off".into()));
         }
+        self.blur.set_sent_camera(None);
         self.camera.capture = None;
         self.camera.capture = Some(self.capture_camera(choice)?);
         self.camera_preview = true;
@@ -1367,6 +1461,8 @@ impl LocalVideo {
             self.camera_cap_for_begin(),
         )?;
         self.camera_preview = false;
+        self.blur
+            .set_sent_camera(Some(self.camera_sink_closed.clone()));
         self.limit_camera_again();
         Ok(())
     }
@@ -1478,7 +1574,7 @@ impl LocalVideo {
     fn camera_checked(
         &self,
         choice: DeviceChoice,
-        target: Arc<std::sync::Mutex<Option<DeviceChoice>>>,
+        target: Arc<Mutex<Option<DeviceChoice>>>,
     ) -> impl FnOnce(CameraCheck) + Send + 'static {
         let timeline = self.timeline.clone();
         let reported = self.missing_camera_reported.clone();
@@ -1576,6 +1672,8 @@ impl LocalVideo {
         self.camera.capture = Some(self.capture_camera(choice)?);
         self.camera_preview = preview;
         if !preview {
+            self.blur
+                .set_sent_camera(Some(self.camera_sink_closed.clone()));
             if let Some(lines) = self.lines.as_ref() {
                 Self::begin_sending_on(
                     &lines.camera,
@@ -1593,6 +1691,7 @@ impl LocalVideo {
         self.camera_preview = false;
         self.camera.capture = None;
         self.hub.reset_camera_key();
+        self.blur.set_sent_camera(None);
         self.blur.set_cutout(None);
         if let Some(lines) = &self.lines
             && lines.camera.direction() != RtpTransceiverDirection::Stopped
@@ -1630,6 +1729,7 @@ impl LocalVideo {
                     "Test window"
                 }
                 .into(),
+                camera: None,
             };
             let _ = commands.send(CallCommand::StartShare(source));
             return Ok(());
@@ -1681,7 +1781,7 @@ impl LocalVideo {
             .ok_or_else(|| Error::Webrtc("no video line negotiated".into()))?;
         let share = lines
             .share
-            .as_ref()
+            .clone()
             .ok_or_else(|| Error::Webrtc("sharing needs a meeting".into()))?;
         if !self.is_available() {
             return Err(Error::Webrtc("video is switched off".into()));
@@ -1716,7 +1816,7 @@ impl LocalVideo {
             self.screen.capture = Some(capture);
         }
         match Self::begin_share_on(
-            share,
+            &share,
             &self.screen.track,
             self.effective_share_fps_limit(),
             !self.share_paused,
@@ -1738,7 +1838,8 @@ impl LocalVideo {
         Ok(())
     }
 
-    fn camera_started(&self, sink_closed: Arc<AtomicBool>, capture: &Capture) {
+    fn camera_started(&mut self, sink_closed: Arc<AtomicBool>, capture: &Capture) {
+        self.camera_sink_closed = sink_closed.clone();
         if let Some(urgent) = &self.urgent {
             urgent.camera_started(FrameStop {
                 sink_closed,
@@ -1763,6 +1864,7 @@ impl LocalVideo {
         self.portal_keep = false;
         self.portal_bound = false;
         self.screen.capture = None;
+        self.share_freeze = Arc::default();
         self.share_continue_refused = false;
         self.hub.forget(&VideoKey::LocalScreen);
         if let Some(share) = self.share_line() {
@@ -1790,7 +1892,7 @@ pub(crate) const CAMERA_FAILED_EVENT: &str = "camera capture failed";
 /// device name.
 fn record_missing_camera(
     timeline: Option<&Timeline>,
-    reported: &std::sync::Mutex<Option<DeviceChoice>>,
+    reported: &Mutex<Option<DeviceChoice>>,
     choice: &DeviceChoice,
     missing: bool,
 ) {
@@ -1851,6 +1953,55 @@ mod tests {
         record_missing_camera(Some(&timeline), &reported, &gone, false);
         record_missing_camera(Some(&timeline), &reported, &gone, true);
         assert_eq!(lines(&timeline).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_paused_share_repeats_its_last_picture_and_lets_no_newer_one_out() {
+        use futures_util::StreamExt as _;
+        use libwebrtc::video_stream::native::NativeVideoStream;
+
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let factory = crate::devices::shared_factory();
+        let mut video = LocalVideo::new(
+            &factory,
+            VideoMode::Platform,
+            VideoHub::new(sender.clone()),
+            sender,
+        );
+        assert!(!video.freeze_share(true), "nothing is shared yet");
+        let mut frames = NativeVideoStream::new(video.share_track());
+        let mut sink = video.screen_sink();
+        video.screen.capture = Some(Capture::Task(tokio::spawn(std::future::pending())));
+        let picture = |size| ScreenFrame::I420(I420Buffer::new(size, size));
+        let mut next = async |wanted: u32| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while frames.next().await.expect("frame").buffer.width() != wanted {}
+            })
+            .await
+        };
+        sink.push_screen(picture(64));
+        next(64).await.expect("the live picture");
+
+        assert!(video.freeze_share(true));
+        assert!(!video.freeze_share(true), "paused already");
+        sink.push_screen(picture(32));
+        video.repeat_frozen_share();
+        next(64).await.expect("the last picture again");
+        sink.push_screen(picture(32));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), next(32))
+                .await
+                .is_err(),
+            "a picture of the pause went out"
+        );
+
+        assert!(video.freeze_share(false));
+        sink.push_screen(picture(32));
+        next(32).await.expect("live again");
+
+        assert!(video.freeze_share(true));
+        video.stop_share();
+        assert!(!video.share_frozen(), "the next share starts unpaused");
     }
 
     #[tokio::test]
@@ -2035,6 +2186,7 @@ mod tests {
             id: 1,
             kind: ShareKind::Screen,
             title: "Test screen".into(),
+            camera: None,
         };
         assert!(video.start_share(&source).is_err());
         assert!(
@@ -2084,6 +2236,7 @@ mod tests {
             id: 1,
             kind: ShareKind::Screen,
             title: "Test screen".into(),
+            camera: None,
         };
         assert!(video.start_share(&source).is_err());
         assert!(
@@ -2227,6 +2380,25 @@ mod tests {
         assert!(hub.drain().is_empty());
         video.camera_sink().push(I420Buffer::new(16, 16));
         assert_eq!(hub.drain()[0].0, VideoKey::LocalCamera);
+    }
+
+    #[test]
+    fn a_picture_that_comes_after_the_camera_went_off_stays_out_of_the_share() {
+        let settings = Arc::new(BlurSettings::default());
+        settings.set_presenter_mode(PresenterMode::SideBySide);
+        let late = || {
+            let mut room = I420Buffer::new(64, 36);
+            settings.set_cutout(crate::presenter_mode::Cutout::whole(&mut room).map(Arc::new));
+            settings.cutout().is_some()
+        };
+        assert!(!late(), "a preview nobody else sees");
+        let closed = Arc::new(AtomicBool::new(false));
+        settings.set_sent_camera(Some(closed.clone()));
+        assert!(late());
+        closed.store(true, Ordering::SeqCst);
+        assert!(!late(), "switched off, the call loop has not got to it");
+        settings.set_sent_camera(None);
+        assert!(!late());
     }
 
     #[tokio::test]
@@ -2587,6 +2759,7 @@ mod tests {
             id: 0,
             kind: ShareKind::Screen,
             title: String::new(),
+            camera: None,
         };
         video.start_share(&source).expect("start share");
         assert_share_sender(&share, &share_track_id, f64::from(SCREEN_SHARE_FPS));
@@ -2773,6 +2946,7 @@ mod tests {
                 id: 0,
                 kind: ShareKind::Screen,
                 title: String::new(),
+                camera: None,
             })
             .expect("start share");
         assert!(camera.sender().track().is_some());

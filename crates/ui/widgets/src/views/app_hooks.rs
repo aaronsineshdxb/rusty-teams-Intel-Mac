@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use app_base::orgs::Org;
 use gpui_kit::*;
 
 use crate::activity_center::ActivityCenter;
@@ -29,10 +30,15 @@ pub struct AppHooks {
     /// The home org of every account, in the order of the profile menu.
     pub accounts: fn(&App) -> Vec<Entity<AppState>>,
     pub show_account: fn(&Entity<AppState>, &mut App),
+    /// Switches a guest org of this account's home org on or off.
+    pub set_org_on: fn(&Entity<AppState>, &Org, bool, &mut App),
     /// False when the app runs on one account alone.
     pub can_add_account: fn(&App) -> bool,
     pub add_account: fn(&mut App),
     pub activity_for: fn(&Entity<AppState>, &App) -> Option<Entity<ActivityCenter>>,
+    /// The same, made when the org never showed.
+    pub open_activity:
+        fn(&Entity<AppState>, &mut Window, &mut App) -> Option<Entity<ActivityCenter>>,
     pub confirm_sign_out: fn(&Entity<AppState>, &mut Window, &mut App),
     /// True when a quit now would show a question first.
     pub quit_would_ask: fn(&App) -> bool,
@@ -86,6 +92,12 @@ pub fn show_account(home: &Entity<AppState>, cx: &mut App) {
     }
 }
 
+pub fn set_org_on(home: &Entity<AppState>, org: &Org, on: bool, cx: &mut App) {
+    if let Some(hooks) = cx.try_global::<AppHooks>().copied() {
+        (hooks.set_org_on)(home, org, on, cx);
+    }
+}
+
 pub fn can_add_account(cx: &App) -> bool {
     cx.try_global::<AppHooks>()
         .is_some_and(|hooks| (hooks.can_add_account)(cx))
@@ -100,6 +112,16 @@ pub fn add_account(cx: &mut App) {
 /// The activity feed of `state`, once its views exist.
 pub fn activity_for(state: &Entity<AppState>, cx: &App) -> Option<Entity<ActivityCenter>> {
     (cx.try_global::<AppHooks>()?.activity_for)(state, cx)
+}
+
+/// The activity feed of a loaded org, also of one that never showed.
+pub fn open_activity(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<ActivityCenter>> {
+    let hooks = cx.try_global::<AppHooks>().copied()?;
+    (hooks.open_activity)(state, window, cx)
 }
 
 pub fn confirm_sign_out(state: &Entity<AppState>, window: &mut Window, cx: &mut App) {

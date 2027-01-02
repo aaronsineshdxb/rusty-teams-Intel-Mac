@@ -16,8 +16,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::call_share_prompt::{ShareStart, start_share};
-use super::call_view::{DISABLED_OPACITY, HEADER_HEIGHT, camera_on, standout_on};
+use super::call_view::HEADER_HEIGHT;
 use super::call_view_menu::menu_switch;
+use super::presenter_mode::mode_tiles;
+use super::share_camera::{content_camera_row, more_row};
 use super::widgets::icon;
 use crate::app_state::AppState;
 use crate::call::{ActiveCall, CallModel};
@@ -29,7 +31,6 @@ pub const SHARE_PANEL_TAG: &str = "call-share-panel";
 pub const SHARE_CONFIRM_TAG: &str = "call-share-panel/share";
 pub const SHARE_PREVIEW_TAG: &str = "call-share-panel/preview";
 pub const SHARE_LIST_VIEW_TAG: &str = "call-share-panel/list-view";
-pub const SHARE_STANDOUT_TAG: &str = "call-share-panel/standout";
 
 const PANEL_WIDTH: f32 = 900.;
 const PANEL_HEIGHT: f32 = 620.;
@@ -62,6 +63,7 @@ pub fn card_tag((kind, id): SourceKey) -> String {
     let kind = match kind {
         ShareKind::Screen => "screen",
         ShareKind::Window => "window",
+        ShareKind::Camera => "camera",
     };
     format!("{SHARE_PANEL_TAG}/{kind}-{id}")
 }
@@ -113,6 +115,7 @@ pub struct SharePanel {
     chosen: Option<SourceKey>,
     screens_folded: bool,
     windows_folded: bool,
+    more_folded: bool,
     _app_changes: Subscription,
 }
 
@@ -128,6 +131,7 @@ impl SharePanel {
             chosen: None,
             screens_folded: false,
             windows_folded: false,
+            more_folded: false,
             _app_changes: changes,
         }
     }
@@ -207,7 +211,7 @@ impl SharePanel {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        match event.keystroke.key.as_str() {
+        match reading_key(&event.keystroke.key) {
             "escape" => self.close(cx),
             // A focused button takes Enter itself.
             "enter" if self.focus.is_focused(window) => self.share(window, cx),
@@ -450,6 +454,13 @@ impl SharePanel {
             |panel| panel.windows_folded = !panel.windows_folded,
             cx,
         );
+        let more_header = self.section_header(
+            "call-share-more",
+            tr("calls.share.more"),
+            self.more_folded,
+            |panel| panel.more_folded = !panel.more_folded,
+            cx,
+        );
         div().flex_1().min_w_0().h_full().child(
             v_flex()
                 .id("call-share-sources")
@@ -474,6 +485,15 @@ impl SharePanel {
                             .text_size(theme::text_label())
                             .text_color(theme::text_muted())
                             .child(tr("calls.chrome.no_windows")),
+                    )
+                })
+                .child(h_flex().w_full().pt(px(8.)).child(more_header))
+                .when(!self.more_folded, |list| {
+                    list.child(content_camera_row(&self.app)).children(
+                        self.app
+                            .read(cx)
+                            .can_share_board()
+                            .then(|| whiteboard_row(&self.app)),
                     )
                 }),
         )
@@ -580,7 +600,8 @@ impl SharePanel {
                     .children(name)
                     .children(shown_picture)
                     .child(heading(tr("calls.share.options")).pt(px(8.)))
-                    .children(self.options(cx)),
+                    .children(self.options(cx))
+                    .child(mode_tiles(&self.app, width - 2. * PANEL_PADDING, cx)),
             )
             .child(
                 h_flex()
@@ -598,17 +619,15 @@ impl SharePanel {
             )
     }
 
-    /// In the order of Teams: sound, video, how the presenter shows.
-    fn options(&self, cx: &mut Context<Self>) -> [AnyElement; 3] {
+    /// In the order of Teams: sound, then video.
+    fn options(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let state = self.app.read(cx);
         let (sound, motion) = (state.call_share_sound, state.call_share_motion);
-        let (standout, camera) = (standout_on(state), camera_on(state));
         [
             option_row(
                 "call-share-sound",
                 tr("calls.chrome.include_computer_sound"),
                 sound,
-                None,
                 cx.listener(move |panel, _, _, cx| {
                     panel
                         .app
@@ -619,36 +638,33 @@ impl SharePanel {
                 "call-share-motion",
                 tr("calls.chrome.optimize_motion"),
                 motion,
-                None,
                 cx.listener(move |panel, _, _, cx| {
                     panel
                         .app
                         .update(cx, |state, cx| state.set_call_share_motion(!motion, cx))
                 }),
             ),
-            option_row(
-                "call-share-standout",
-                tr("calls.chrome.show_me_over_content"),
-                standout,
-                (!camera).then(|| tr("calls.chrome.camera_on_first")),
-                cx.listener(move |panel, _, _, cx| {
-                    panel.app.update(cx, |state, cx| {
-                        if camera_on(state) {
-                            state.set_call_share_standout(!standout, cx)
-                        }
-                    })
-                }),
-            ),
         ]
     }
 }
 
-/// A switch with its label. `blocked` says why it cannot be used now.
+fn whiteboard_row(app: &Entity<AppState>) -> impl IntoElement {
+    let app = app.clone();
+    more_row(
+        "call-share-whiteboard",
+        "call-share-panel/whiteboard",
+        IconName::Frame,
+        tr("calls.share.whiteboard"),
+        Some(tr("calls.share.whiteboard_detail")),
+        move |cx| app.update(cx, |state, cx| state.share_call_board(cx)),
+    )
+}
+
+/// A switch with its label.
 fn option_row(
     id: &'static str,
     label: String,
     on: bool,
-    blocked: Option<String>,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     v_flex()
@@ -668,15 +684,8 @@ fn option_row(
                 .child(div().flex_1().min_w_0().child(label))
                 .child(menu_switch(id, on)),
         )
-        .map(|row| match blocked {
-            None => row.cursor_pointer().on_click(toggle),
-            Some(reason) => row.opacity(DISABLED_OPACITY).child(
-                div()
-                    .text_size(theme::text_caption())
-                    .text_color(theme::text_muted())
-                    .child(reason),
-            ),
-        })
+        .cursor_pointer()
+        .on_click(toggle)
         .into_any_element()
 }
 
@@ -706,6 +715,7 @@ fn kind_icon(kind: ShareKind) -> IconName {
     match kind {
         ShareKind::Screen => IconName::Monitor,
         ShareKind::Window => IconName::AppWindow,
+        ShareKind::Camera => IconName::Camera,
     }
 }
 

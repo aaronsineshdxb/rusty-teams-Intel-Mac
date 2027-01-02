@@ -1,3 +1,4 @@
+use app_ui_kit::spoken::read_news;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -265,7 +266,7 @@ impl Splash {
                     .h(px(16.))
                     .text_size(px(HINT_SIZE))
                     .text_color(theme::text_faint())
-                    .children(hint),
+                    .children(hint.map(|hint| read_news("splash-hint", hint))),
             )
             .children(action.map(|action| div().mt(px(12.)).child(action)));
         Some(match fading {
@@ -338,15 +339,36 @@ impl Asset for LogoSteps {
         source: LogoSource,
         _: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        async move {
-            let icon = image::load_from_memory(source.app_icon.png()).ok()?;
-            let logo = LOGO_SIZE * f32::from_bits(source.scale);
-            Some(Arc::new(RenderImage::new(logo_steps(
-                icon.to_rgba32f(),
-                logo,
-            ))))
-        }
+        async move { load_logo(source) }
     }
+}
+
+#[cfg(not(test))]
+fn load_logo(source: LogoSource) -> Option<Arc<RenderImage>> {
+    draw_logo(source)
+}
+
+/// Every test that opens the main window shows the logo first, so it is drawn once for all.
+#[cfg(test)]
+fn load_logo(source: LogoSource) -> Option<Arc<RenderImage>> {
+    type Logos = Vec<(LogoSource, Arc<RenderImage>)>;
+    static LOGOS: std::sync::Mutex<Logos> = std::sync::Mutex::new(Vec::new());
+    let mut logos = LOGOS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, logo)) = logos.iter().find(|(known, _)| *known == source) {
+        return Some(logo.clone());
+    }
+    let logo = draw_logo(source)?;
+    logos.push((source, logo.clone()));
+    Some(logo)
+}
+
+fn draw_logo(source: LogoSource) -> Option<Arc<RenderImage>> {
+    let icon = image::load_from_memory(source.app_icon.png()).ok()?;
+    let logo = LOGO_SIZE * f32::from_bits(source.scale);
+    let steps = logo_steps(icon.to_rgba32f(), logo);
+    Some(Arc::new(RenderImage::new(steps)))
 }
 
 /// `logo` is the smallest edge length in device pixels.
@@ -454,10 +476,9 @@ fn bar(running: bool, still: bool) -> Div {
 }
 
 fn status_line(status: String, still: bool) -> AnyElement {
-    let line = div()
+    let line = read_news("splash-status", status.clone())
         .text_size(px(STATUS_SIZE))
-        .text_color(theme::text_muted())
-        .child(status.clone());
+        .text_color(theme::text_muted());
     let slot = div()
         .mt(px(STATUS_TOP_GAP))
         .h(px(STATUS_SIZE * 1.4))

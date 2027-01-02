@@ -3,6 +3,7 @@ use std::sync::Arc;
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt as _;
 use tokio::sync::Mutex;
 
+use super::own_board::OnStage;
 use super::setup::{DriveState, DriveStep};
 use super::*;
 
@@ -184,6 +185,11 @@ pub(super) fn settle_share_pause(
     control: &mut CallControl,
     timeline: &Timeline,
 ) {
+    let frozen = s.local_video.share_frozen();
+    if frozen != s.shown_share_paused {
+        s.shown_share_paused = frozen;
+        control.send(CallUpdate::SharePaused(frozen));
+    }
     let paused = s.direct_hold(control);
     pause_share(s, paused, timeline);
     if paused && let Some(next) = &s.next {
@@ -420,6 +426,29 @@ pub(super) async fn try_offer_share_stop(
     s.same_peer_deadline = Some(Instant::now() + SAME_PEER_ANSWER_LIMIT);
     s.same_peer_grace_until = None;
     Ok(())
+}
+
+fn tell_together_bot(s: &mut DriveState, message: &serde_json::Value) -> bool {
+    let bot = (s.roster.together_bot()).and_then(|bot| bot.data_source);
+    let (Some(bot), Some(channel)) = (bot, &s.current.data_channel) else {
+        return false;
+    };
+    let sequence = s.together_messages as u16;
+    s.together_messages += 1;
+    let bytes = packetize(
+        TOGETHER_DATA_ID,
+        sequence,
+        bot,
+        message.to_string().as_bytes(),
+    );
+    channel.send(&bytes, true).is_ok()
+}
+
+pub(super) fn ask_for_seats(s: &mut DriveState) {
+    let now = Instant::now().into_std();
+    if s.seat_plan.may_ask(now) && tell_together_bot(s, &seat_mapping_message()) {
+        s.seat_plan.note_asked(now);
+    }
 }
 
 #[allow(unused_variables, unreachable_code, clippy::too_many_arguments)]
@@ -846,6 +875,7 @@ pub(super) async fn on_command(
             }
         }
         Some(CallCommand::StartPortalShare(kind)) => {
+            super::own_board::stop(s);
             let direct = s.layout == Layout::OneToOne && s.negotiator.path() == MediaPath::Direct;
             if !s.remote_set {
                 control.send(CallUpdate::Notice(NOT_CONNECTED_FOR_VIDEO.into()));
@@ -929,6 +959,7 @@ pub(super) async fn on_command(
             }
         }
         Some(CallCommand::StartShare(source)) => {
+            super::own_board::stop(s);
             let direct = s.layout == Layout::OneToOne && s.negotiator.path() == MediaPath::Direct;
             if !s.remote_set {
                 control.send(CallUpdate::Notice(NOT_CONNECTED_FOR_VIDEO.into()));
@@ -956,7 +987,8 @@ pub(super) async fn on_command(
                     ))),
                 }
             } else if direct && (s.same_peer.is_some() || s.glare_resend.is_some()) {
-                if s.local_video.portal_awaiting_start() {
+                // The own camera is just going off for a share that needs it.
+                if s.local_video.portal_awaiting_start() || source.camera.is_some() {
                     // The picked capture is already bound: keep the
                     // pick and start it once the change settles.
                     s.share_pending = Some(source);
@@ -1146,6 +1178,13 @@ pub(super) async fn on_command(
             s.share_sound_wanted = on;
             sync_share_software_audio(s, options, live, control, timeline);
         }
+        Some(CallCommand::PauseShare(paused)) => {
+            if s.local_video.freeze_share(paused) {
+                let detail = if paused { "paused" } else { "resumed" };
+                timeline.record("screen share", detail);
+                sync_share_software_audio(s, options, live, control, timeline);
+            }
+        }
         Some(CallCommand::RefreshShareSources) => {
             refresh_share_sources(control.updates(), options.video, true)
         }
@@ -1317,6 +1356,49 @@ pub(super) async fn on_command(
                 timeline,
             );
         }
+        Some(CallCommand::RenameSelf(name)) => {
+            let sequence_number = s.roster.name_sequence(&s.own_mri);
+            let result = on_heap(|| {
+                s.remote.signaling.rename_self(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    &name,
+                    sequence_number,
+                    &s.links,
+                )
+            })
+            .await;
+            s.rename_request = result.is_ok().then(|| RenameRequest {
+                name,
+                sent: std::time::Instant::now(),
+            });
+            report_organizer_result(result, "rename", RENAME_FAILED_NOTICE, control, timeline);
+        }
+        Some(CallCommand::StartMeeting) => {
+            if !s.green_room.is_waiting() || s.green_room.is_starting() {
+                return Ok(DriveStep::Stay);
+            }
+            let sequence = s.green_room.sequence();
+            match on_heap(|| {
+                s.remote.signaling.start_meeting(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    sequence,
+                    &s.links,
+                )
+            })
+            .await
+            {
+                Ok(operation) => {
+                    s.green_room.start(operation, std::time::Instant::now());
+                    control.send(CallUpdate::GreenRoom(s.green_room.clone()));
+                }
+                Err(error) => {
+                    timeline.record("meeting start failed", error.to_string());
+                    control.send(CallUpdate::Notice(START_MEETING_FAILED_NOTICE.into()));
+                }
+            }
+        }
         Some(CallCommand::MuteAll) => {
             let others: Vec<String> = s
                 .roster
@@ -1458,7 +1540,9 @@ pub(super) async fn on_command(
         Some(CallCommand::Invite {
             callees,
             group_thread,
+            room_code,
         }) => {
+            let only_bot = callees.iter().all(|callee| callee.mri == TOGETHER_BOT_MRI);
             let thread = group_thread.or_else(|| s.meeting_chat.clone());
             let result = on_heap(|| {
                 s.remote.signaling.add_participants(
@@ -1467,6 +1551,7 @@ pub(super) async fn on_command(
                     &callees,
                     thread.as_deref(),
                     s.meeting_target.as_ref(),
+                    room_code,
                     &s.links,
                 )
             })
@@ -1474,6 +1559,10 @@ pub(super) async fn on_command(
             if result.is_err() {
                 let mris = callees.into_iter().map(|callee| callee.mri).collect();
                 control.send(CallUpdate::InviteFailed(mris));
+            }
+            if only_bot && let Err(error) = &result {
+                timeline.record("together mode bot", error.to_string());
+                return Ok(DriveStep::Next);
             }
             report_organizer_result(
                 result,
@@ -1503,6 +1592,7 @@ pub(super) async fn on_command(
                     &[invitee],
                     thread.as_deref(),
                     s.meeting_target.as_ref(),
+                    None,
                     &s.links,
                 )
                 .await;
@@ -1532,6 +1622,17 @@ pub(super) async fn on_command(
                 let _ = updates.send(CallUpdate::BreakoutRooms(rooms));
             });
         }
+        Some(CallCommand::ManageBreakoutRooms) => {
+            let (conversation, own) = (&s.remote.conversation, &s.remote.participant);
+            let result = on_heap(|| s.remote.signaling.manage_rooms(conversation, own)).await;
+            report_organizer_result(
+                result,
+                "manage breakout rooms",
+                MANAGE_ROOMS_FAILED_NOTICE,
+                control,
+                timeline,
+            );
+        }
         Some(CallCommand::LoadMeetingOptions) => {
             let update = match &s.meeting_target {
                 Some(target) => on_heap(|| meeting_options::fetch(&inner.session, target))
@@ -1553,6 +1654,37 @@ pub(super) async fn on_command(
                 control.send(CallUpdate::Capability(s.capability));
             }
             control.send(CallUpdate::MeetingOptionsSaved(update));
+        }
+        Some(CallCommand::ChooseTogetherScene(url)) => {
+            let message = select_scene_message(&url, s.together_messages + 1);
+            let sent = tell_together_bot(s, &message);
+            timeline.record("together mode scene", format!("sent {sent}"));
+            if !sent {
+                control.send(CallUpdate::TogetherScene(TogetherNews::SceneRefused));
+            }
+        }
+        Some(CallCommand::TogetherForAll(on)) => {
+            let (signaling, conversation, own) = (
+                &s.remote.signaling,
+                &s.remote.conversation,
+                &s.remote.participant,
+            );
+            let (result, notice) = if on {
+                (
+                    on_heap(|| signaling.together_for_all(conversation, own)).await,
+                    TOGETHER_FOR_ALL_FAILED_NOTICE,
+                )
+            } else {
+                let stopped = on_heap(|| signaling.stop_together_for_all(conversation, own)).await;
+                (stopped.map(|()| 200), STOP_TOGETHER_FOR_ALL_FAILED_NOTICE)
+            };
+            report_organizer_result(
+                result,
+                "together mode for everyone",
+                notice,
+                control,
+                timeline,
+            );
         }
         Some(CallCommand::Spotlight { mri }) => {
             let result = on_heap(|| {
@@ -1804,12 +1936,27 @@ pub(super) async fn on_command(
             let updates = control.updates();
             tokio::spawn(async move {
                 let update = match whiteboard::fetch_board(&session, &target, &title).await {
-                    Ok(url) => CallUpdate::WhiteboardUrl(url),
+                    Ok(board) => CallUpdate::WhiteboardUrl(board.url),
                     Err(_) => CallUpdate::Notice(WHITEBOARD_OPEN_FAILED_NOTICE.into()),
                 };
                 let _ = updates.send(update);
             });
         }
+        Some(CallCommand::ShareBoard { title }) => {
+            if s.local_video.share_live() {
+                stop_mixer_share(s, options, live, control, timeline, ShareEnd::Stop);
+            }
+            let board = OnStage::Board { title };
+            super::own_board::start(s, inner.session.clone(), board, control);
+        }
+        Some(CallCommand::ShareApp(app)) => {
+            if s.local_video.share_live() {
+                stop_mixer_share(s, options, live, control, timeline, ShareEnd::Stop);
+            }
+            super::own_board::start(s, inner.session.clone(), OnStage::App(app), control);
+        }
+        Some(CallCommand::BoardAddress(address)) => super::own_board::change_address(s, address),
+        Some(CallCommand::StopBoard) => super::own_board::stop(s),
         Some(CallCommand::SetBackground(choice)) => {
             apply_background(choice, &s.local_video, control, timeline)
         }
@@ -1824,12 +1971,17 @@ pub(super) async fn on_command(
             control.send(CallUpdate::IncomingVideo(enabled));
         }
         Some(CallCommand::SetVideoWants(wants)) => {
+            let sees_scene = (wants.iter())
+                .any(|want| [TOGETHER_BOT_MRI, TOGETHER_PANORAMA].contains(&want.mri.as_str()));
             if s.video.set_wants(wants) {
                 send_receive_change(control, s.video.reselect(&s.roster));
             }
+            if sees_scene && s.seat_plan.is_empty() {
+                ask_for_seats(s);
+            }
         }
         Some(CallCommand::SetShareMotion(on)) => s.local_video.set_motion(on),
-        Some(CallCommand::SetShareStandout(on)) => s.local_video.set_standout(on),
+        Some(CallCommand::SetPresenterMode(mode)) => s.local_video.set_presenter_mode(mode),
         Some(CallCommand::SetCameraEffects(effects)) => s.local_video.set_effects(effects),
         Some(CallCommand::SendReaction(reaction, skin_tone)) => {
             if let Err(error) = on_heap(|| {
@@ -1875,6 +2027,40 @@ pub(super) async fn on_command(
                 Err(error) => {
                     timeline.record("meeting timer failed", error.to_string());
                     control.send(CallUpdate::Notice(MEETING_TIMER_FAILED_NOTICE.into()));
+                }
+            }
+        }
+        Some(CallCommand::ListenTo(group)) => {
+            let before = s.interpretation.chosen().map(|group| group.id.clone());
+            let Some(target) = group.as_ref().or(before.as_ref()).cloned() else {
+                return Ok(DriveStep::Stay);
+            };
+            if group == before {
+                return Ok(DriveStep::Stay);
+            }
+            match on_heap(|| {
+                s.remote.signaling.change_language_group(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    &target,
+                    group.is_none(),
+                    &s.links,
+                )
+            })
+            .await
+            {
+                Ok(operation) => {
+                    s.group_request = Some(GroupRequest {
+                        operation,
+                        before,
+                        sent: std::time::Instant::now(),
+                    });
+                    s.interpretation.choose(group);
+                    control.send(CallUpdate::Interpretation(s.interpretation.clone()));
+                }
+                Err(error) => {
+                    timeline.record("language group failed", error.to_string());
+                    control.send(CallUpdate::Notice(LISTEN_TO_FAILED_NOTICE.into()));
                 }
             }
         }

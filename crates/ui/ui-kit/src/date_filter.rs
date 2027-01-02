@@ -389,7 +389,8 @@ fn range_row(range: DateRange, tag: &'static str, has_check: bool, checked: bool
     h_flex()
         .id(tag)
         .debug_selector(move || tag.into())
-        .role(Role::MenuItem)
+        .role(Role::MenuItemCheckBox)
+        .aria_toggled(checked.into())
         .aria_label(range.label())
         .tab_index(0)
         .h(MENU_ITEM_HEIGHT)
@@ -666,10 +667,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_double_click_on_a_day_keeps_the_popover_open(cx: &mut TestAppContext) {
-        let (_, cx) = host(None, cx);
+        let (_, cx) = host(Some(DateRange::Between(march(10), march(20))), cx);
         click(CHIP_TAG, cx);
-        click(FROM, cx);
-        let day = format!("{DAY_GRID}-{}", today());
+        click(TO, cx);
+        let day = format!("{DAY_GRID}-{}", march(31));
         let position = cx.debug_bounds(day.clone().leak()).unwrap().center();
         assert!(!cx.debug_bounds(POPOVER_TAG).unwrap().contains(&position));
         click(&day, cx);

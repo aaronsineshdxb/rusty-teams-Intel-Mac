@@ -7,9 +7,10 @@ use libwebrtc::desktop_capturer::{
     PortalPickerEvent,
 };
 use libwebrtc::native::yuv_helper::{argb_scale, argb_to_i420};
-use libwebrtc::video_frame::I420Buffer;
+use libwebrtc::video_frame::{I420Buffer, VideoBuffer as _};
 
 use crate::capture::Capture;
+use crate::content_camera::{ContentCamera, capture_content};
 use crate::error::{Error, Result};
 use crate::notices::STOP_REASON_NO_PICTURE;
 use crate::video_frame::VideoPicture;
@@ -19,13 +20,16 @@ use crate::win_timer::HighResSleep;
 pub enum ShareKind {
     Screen,
     Window,
+    /// A whiteboard or a document in front of the camera.
+    Camera,
 }
 
 impl ShareKind {
-    fn source_type(self) -> DesktopCaptureSourceType {
+    fn source_type(self) -> Option<DesktopCaptureSourceType> {
         match self {
-            ShareKind::Screen => DesktopCaptureSourceType::Screen,
-            ShareKind::Window => DesktopCaptureSourceType::Window,
+            ShareKind::Screen => Some(DesktopCaptureSourceType::Screen),
+            ShareKind::Window => Some(DesktopCaptureSourceType::Window),
+            ShareKind::Camera => None,
         }
     }
 }
@@ -35,9 +39,20 @@ pub struct ShareSource {
     pub id: u64,
     pub kind: ShareKind,
     pub title: String,
+    /// Which camera shows it, for `ShareKind::Camera`.
+    pub camera: Option<ContentCamera>,
 }
 
 impl ShareSource {
+    pub fn of_camera(content: ContentCamera, title: String) -> Self {
+        ShareSource {
+            id: 0,
+            kind: ShareKind::Camera,
+            title,
+            camera: Some(content),
+        }
+    }
+
     pub fn label(&self) -> String {
         match (self.kind, self.title.trim()) {
             (ShareKind::Screen, "") => "Entire screen".to_owned(),
@@ -52,7 +67,7 @@ fn capturer(kind: ShareKind) -> Option<DesktopCapturer> {
 }
 
 fn capturer_for(kind: ShareKind, way: CaptureWay) -> Option<DesktopCapturer> {
-    let mut options = DesktopCapturerOptions::new(kind.source_type());
+    let mut options = DesktopCapturerOptions::new(kind.source_type()?);
     options.set_include_cursor(true);
     options.set_allow_wgc(way == CaptureWay::Usual);
     DesktopCapturer::new(options)
@@ -126,6 +141,7 @@ fn sources_of(kind: ShareKind) -> Vec<(ShareSource, CaptureSource)> {
                     id: source.id(),
                     kind,
                     title: source.title(),
+                    camera: None,
                 },
                 source,
             )
@@ -536,6 +552,36 @@ fn share_frame(
     ))
 }
 
+/// Turns captured frames into pictures to send. A shared screen mostly stands still, and the same
+/// frame then comes again and again: its first repeat is converted and kept, later ones copy that.
+#[derive(Default)]
+struct SharePictures {
+    scratch: Vec<u8>,
+    still: Option<I420Buffer>,
+}
+
+impl SharePictures {
+    fn picture(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        changed: bool,
+    ) -> Option<I420Buffer> {
+        if changed {
+            self.still = None;
+            return share_frame(bytes, width, height, stride, &mut self.scratch);
+        }
+        if self.still.is_none() {
+            self.still = share_frame(bytes, width, height, stride, &mut self.scratch);
+        }
+        // A copy: the presenter is drawn into the picture that goes out.
+        let still = self.still.as_ref()?;
+        Some(still.scale(still.width() as i32, still.height() as i32))
+    }
+}
+
 fn i420_from_bgra(bytes: &[u8], width: u32, height: u32, stride: u32) -> I420Buffer {
     let mut buffer = I420Buffer::new(width, height);
     let (stride_y, stride_u, stride_v) = buffer.strides();
@@ -587,6 +633,14 @@ pub(crate) fn start_screen_capture_frames(
     report: impl Fn(String) + Send + Sync + 'static,
     ended: impl FnOnce(Option<String>) + Send + 'static,
 ) -> Result<Capture> {
+    if let Some(content) = &wanted.camera {
+        let mut deliver = deliver;
+        return capture_content(
+            content,
+            move |picture| deliver(ScreenFrame::I420(picture)),
+            ended,
+        );
+    }
     if current_share_picker() == SharePicker::Portal {
         let ended = Arc::new(Mutex::new(Some(ended)));
         let failed = ended.clone();
@@ -885,7 +939,7 @@ pub(crate) fn start_portal_capture_frames(
         let active_end: Arc<Mutex<Option<ActiveShareStop>>> = Arc::default();
         let end_mark = active_end.clone();
         let seen_frame = Arc::new(AtomicBool::new(false));
-        let mut scaled_scratch = Vec::new();
+        let mut pictures = SharePictures::default();
         capturer.start_capture(None, move |result| {
             if !gate.load(Ordering::SeqCst) {
                 let Some(events) = &frame_events else { return };
@@ -905,12 +959,12 @@ pub(crate) fn start_portal_capture_frames(
                         *since = None;
                     }
                     let (width, height) = (frame.width() as u32 & !1, frame.height() as u32 & !1);
-                    if let Some(picture) = share_frame(
+                    if let Some(picture) = pictures.picture(
                         frame.data(),
                         width,
                         height,
                         frame.stride(),
-                        &mut scaled_scratch,
+                        frame.changed(),
                     ) {
                         deliver(ScreenFrame::I420(picture));
                     }
@@ -969,6 +1023,7 @@ pub(crate) fn start_portal_capture_frames(
                 id: 0,
                 kind,
                 title: String::new(),
+                camera: None,
             })
         } else {
             None
@@ -1036,6 +1091,36 @@ mod tests {
         assert_eq!(scratch.as_ptr(), first_ptr);
         assert_eq!(scratch.capacity(), first_cap);
         assert!(share_frame(&[0u8; 8], 4, 2, 16, &mut scratch).is_none());
+    }
+
+    #[test]
+    fn a_still_share_repeats_its_picture_and_shows_the_next_change() {
+        let (width, height) = (2560, 1440);
+        let frame = |seed: usize| -> Vec<u8> {
+            (0..width as usize * height as usize * 4)
+                .map(|index| (index * 31 / 7 + seed) as u8)
+                .collect()
+        };
+        let planes = |picture: &I420Buffer| {
+            let (y, u, v) = picture.data();
+            [y.to_vec(), u.to_vec(), v.to_vec()]
+        };
+        let (first, second) = (frame(0), frame(90));
+        let mut pictures = SharePictures::default();
+        let mut take = |bytes: &[u8], changed| {
+            pictures
+                .picture(bytes, width, height, width * 4, changed)
+                .expect("a picture")
+        };
+        let shown = planes(&take(&first, true));
+        // The presenter drawn into one picture is not in the next.
+        take(&first, false).data_mut().0.fill(0);
+        assert!(planes(&take(&first, false)) == shown);
+        // The kept picture is used, the pixels are not read again.
+        assert!(planes(&take(&second, false)) == shown);
+        let next = planes(&take(&second, true));
+        assert!(next != shown);
+        assert!(planes(&take(&second, false)) == next);
     }
 
     #[test]
@@ -1253,12 +1338,14 @@ mod tests {
             id: 1,
             kind: ShareKind::Screen,
             title: String::new(),
+            camera: None,
         };
         assert_eq!(screen.label(), "Entire screen");
         let window = ShareSource {
             id: 2,
             kind: ShareKind::Window,
             title: " Notes ".into(),
+            camera: None,
         };
         assert_eq!(window.label(), "Notes");
     }
@@ -1378,6 +1465,7 @@ mod portal_mode_tests {
             id: 1,
             kind: ShareKind::Screen,
             title: "Desk".into(),
+            camera: None,
         }];
         assert!(share_sources_for_menu(SharePicker::Portal, sources.clone()).is_empty());
         assert_eq!(
@@ -1401,6 +1489,7 @@ mod portal_share_tests {
             id: 7,
             kind: ShareKind::Screen,
             title: "Desk".into(),
+            camera: None,
         };
         assert!(matches!(
             portal_follow_up(PortalPickerEvent::Selected, Some(source.clone())),

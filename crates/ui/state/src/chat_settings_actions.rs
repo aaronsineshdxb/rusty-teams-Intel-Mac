@@ -137,6 +137,14 @@ impl AppState {
         self.chat_settings.sign_language()
     }
 
+    pub fn filters_profanity(&self) -> bool {
+        self.chat_settings.filters_profanity()
+    }
+
+    pub fn save_profanity_filter(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.save_chat_setting(ChatSettingChange::ProfanityFilter(enabled), cx);
+    }
+
     pub fn refresh_chat_settings(&mut self, cx: &mut Context<Self>) {
         let (read, is_personal, read_generations, read_completions) =
             if let Some(engine) = self.engine.clone() {
@@ -464,7 +472,7 @@ impl AppState {
         };
         let muted = mode == ChatNotificationMode::Mute;
         let _ = self.store.set_chat_muted(chat_id, muted);
-        self.reload_sidebar(cx);
+        self.show_changed_chat(chat_id, cx);
         let Some(engine) = engine_or_demo else {
             self.demo_chat_desktop.insert(chat_id.to_owned(), desktop);
             return;
@@ -480,7 +488,7 @@ impl AppState {
             },
             move |state, cx| {
                 let _ = state.store.set_chat_muted(&revert_id, previous_muted);
-                state.reload_sidebar(cx);
+                state.show_changed_chat(&revert_id, cx);
             },
             |_, _| {},
             cx,

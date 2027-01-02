@@ -20,14 +20,16 @@ mod layout_guard;
 mod linux_browser;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux_park;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod linux_park_personal;
 mod loaded_accounts;
 mod loaded_orgs;
 #[cfg(any(target_os = "macos", test))]
 mod mac_open_browser;
 #[cfg(any(target_os = "macos", test))]
 mod mac_terminate;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod park_landing;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod park_personal;
 mod quit;
 mod sign_out;
 mod views;
@@ -53,7 +55,7 @@ use app_viewers::{mermaid, video_player};
 use app_widgets::{
     active_appearance, active_locale, i18n, keyboard_layout, main_window, nav_history,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use state::webview_sign_in;
 use state::{
     app_state, backend, browser_control, browser_sign_in, caldav_credentials, chat_list_width,
@@ -346,7 +348,9 @@ fn main() {
         {
             let _ = store::account::select(&first);
         }
-        std::process::exit(command_line::run(std::env::args_os()));
+        std::process::exit(command_line::run(std::env::args_os(), || {
+            state::account_context::AccountContext::saved_database(store::account::process())
+        }));
     }
     let arguments = match parse_arguments(words) {
         Ok(arguments) => arguments,
@@ -418,6 +422,8 @@ fn main() {
     }
     store::report_slow_locks_to(|message| diagnostics::record(message));
     gpui_kit::report_frames_to(diagnostics::note_frame);
+    #[cfg(target_os = "linux")]
+    app_base::linux_certificates::trust_the_host();
     #[cfg(target_os = "linux")]
     app_base::linux_fonts::hide_system_color_emoji();
     #[cfg(target_os = "linux")]
@@ -682,6 +688,7 @@ fn main() {
             views::custom_keys::load(&store);
             bind_keys(cx);
             keyboard_layout::follow_layout_changes(cx);
+            crate::views::shortcuts::follow_layout_changes(cx);
             let mut opened: Vec<_> = sessions
                 .into_iter()
                 .map(|session| OpenedAccount::new(session, arguments.channels_tab, cx))
@@ -714,8 +721,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             app_menu::install(state.clone(), cx);
             if mode.capabilities().mcp_agents {
-                agent_api::init(state.read(cx).store.clone(), arguments.demo, cx);
-                agent_api::follow_state(&state, cx);
+                agent_api::install(&state, cx);
                 agents::install(state.clone(), cx);
                 agent_direct::install(state.clone(), cx);
             }

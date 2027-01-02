@@ -7,6 +7,8 @@ use url::{Position, Url};
 
 use crate::captions::{self, BotAction};
 use crate::error::{Error, Result};
+use crate::green_room::start_meeting_body;
+use crate::interpretation;
 use crate::meeting_timer::{self, MeetingTimerState};
 use crate::organizer::{self, Invitee, Target};
 use crate::reaction::{Reaction, reaction_message};
@@ -17,6 +19,7 @@ use crate::timeline::Timeline;
 use crate::transfer::{self, TransferTarget};
 use crate::trouter_events::{CallbackLinks, acceptance_links, acknowledgement_links};
 use crate::video_layout::MediaDescription;
+use crate::whiteboard::BoardAddress;
 
 pub const EPCONV_URL: &str = chatsvc::endpoints::DEFAULT_CONVERSATION_SERVICE;
 pub const ECHO_BOT_MRI: &str = "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0";
@@ -76,6 +79,7 @@ const CALL_LINK_NAMES: [&str; 5] = [
     "end",
 ];
 pub(crate) const MEETING_MESSAGE_ID: &str = "0";
+const CONTENT_SHARE_HEADER: &str = "X-Microsoft-Skype-ContentSharing-Chain-ID";
 const RAISE_HANDS: &str = "raiseHands";
 const CANCEL_CODE: i64 = 487;
 const DECLINE_CODE: i64 = 603;
@@ -656,6 +660,29 @@ impl Signaling {
             .map(|response| response.body)
     }
 
+    pub(crate) async fn delete_json(&self, url: &str, body: Value) -> Result<()> {
+        self.send("DELETE contentSharing", Method::Delete, url, Some(body))
+            .await
+            .map(|_| ())
+    }
+
+    /// Starts to share content. `addModalitySuccess` or `addModalityFailure` says how it went.
+    pub(crate) async fn share_content(
+        &self,
+        conversation: &Conversation,
+        correlation_id: &str,
+        body: Value,
+    ) -> Result<()> {
+        let url = conversation.link("addModality")?;
+        let mut request = self.request(Method::Post, url, Some(body));
+        request
+            .headers
+            .push((CONTENT_SHARE_HEADER.into(), correlation_id.to_owned()));
+        self.exchange(&self.session, "POST addModality (content)", request)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn post_empty(&self, label: &str, url: &str) -> Result<()> {
         self.send(label, Method::Post, url, None).await.map(|_| ())
     }
@@ -801,6 +828,16 @@ impl Signaling {
         state_ids: &[String],
     ) -> Result<()> {
         let body = remove_states_body(from.wire(), self.next_state_sequence(), state_ids);
+        self.post_json("POST removeState", conversation.link("removeState")?, body)
+            .await
+    }
+
+    pub async fn stop_together_for_all(
+        &self,
+        conversation: &Conversation,
+        from: &Participant,
+    ) -> Result<()> {
+        let body = stop_together_for_all_body(from.wire(), self.next_state_sequence());
         self.post_json("POST removeState", conversation.link("removeState")?, body)
             .await
     }
@@ -964,6 +1001,28 @@ impl Signaling {
         .map(|response| response.status)
     }
 
+    /// Changes the name this meeting shows for you.
+    pub async fn rename_self(
+        &self,
+        conversation: &Conversation,
+        from: &Participant,
+        name: &str,
+        sequence_number: u64,
+        callbacks: &CallbackLinks,
+    ) -> Result<u16> {
+        let status_url = callbacks.conversation("updateParticipantPropertiesStatus");
+        let operation = uuid::Uuid::new_v4().to_string();
+        let body = organizer::rename_body(from, name, sequence_number, &status_url, &operation);
+        self.send(
+            "POST updateParticipantProperties",
+            Method::Post,
+            conversation.link("updateParticipantProperties")?,
+            Some(body),
+        )
+        .await
+        .map(|response| response.status)
+    }
+
     pub async fn mute_everyone(
         &self,
         conversation: &Conversation,
@@ -975,6 +1034,39 @@ impl Signaling {
             "POST mute (all)",
             Method::Post,
             conversation.link("mute")?,
+            Some(body),
+        )
+        .await
+        .map(|response| response.status)
+    }
+
+    pub async fn together_for_all(
+        &self,
+        conversation: &Conversation,
+        from: &Participant,
+    ) -> Result<u16> {
+        let sequence = self.next_state_sequence();
+        let body = organizer::together_for_all_body(from.wire(), sequence, &from.mri);
+        self.send(
+            "POST publishState (together mode)",
+            Method::Post,
+            conversation.link("publishState")?,
+            Some(body),
+        )
+        .await
+        .map(|response| response.status)
+    }
+
+    pub async fn manage_rooms(
+        &self,
+        conversation: &Conversation,
+        from: &Participant,
+    ) -> Result<u16> {
+        let body = organizer::manage_rooms_body(from.wire(), self.next_state_sequence());
+        self.send(
+            "POST publishState (manage breakout rooms)",
+            Method::Post,
+            conversation.link("publishState")?,
             Some(body),
         )
         .await
@@ -1064,6 +1156,7 @@ impl Signaling {
         callees: &[Callee],
         group_thread: Option<&str>,
         meeting: Option<&MeetingTarget>,
+        room_code: Option<u16>,
         callbacks: &CallbackLinks,
     ) -> Result<u16> {
         let invitees: Vec<Invitee> = callees
@@ -1080,6 +1173,7 @@ impl Signaling {
             &invitees,
             group_thread,
             meeting,
+            room_code,
             callbacks,
         )
         .await
@@ -1092,13 +1186,20 @@ impl Signaling {
         invitees: &[Invitee],
         group_thread: Option<&str>,
         meeting: Option<&MeetingTarget>,
+        room_code: Option<u16>,
         callbacks: &CallbackLinks,
     ) -> Result<u16> {
         let group_chat = group_thread.map_or(Value::Null, |thread_id| {
             organizer::group_chat_for(thread_id, meeting.is_some())
         });
-        let body =
-            organizer::add_participants_body(from.wire(), invitees, group_chat, meeting, callbacks);
+        let body = organizer::add_participants_body(
+            from.wire(),
+            invitees,
+            group_chat,
+            meeting,
+            room_code,
+            callbacks,
+        );
         let url = conversation.link(organizer::add_link_name(group_thread.is_some()))?;
         self.send("POST add (invite)", Method::Post, url, Some(body))
             .await
@@ -1127,6 +1228,62 @@ impl Signaling {
             Some(body),
         )
         .await?;
+        Ok(operation_id)
+    }
+
+    /// Starts the meeting for the attendees. Answers with the operation that the server names later.
+    pub async fn start_meeting(
+        &self,
+        conversation: &Conversation,
+        from: &Participant,
+        sequence: u64,
+        callbacks: &CallbackLinks,
+    ) -> Result<String> {
+        let operation = uuid::Uuid::new_v4().to_string();
+        let status_url = callbacks.conversation("updateMeetingLiveStateStatus");
+        let body = start_meeting_body(from.wire(), sequence, &status_url, &operation);
+        self.send(
+            "POST updateMeetingLiveState",
+            Method::Post,
+            conversation.link("updateMeetingLiveState")?,
+            Some(body),
+        )
+        .await?;
+        Ok(operation)
+    }
+
+    /// Joins a language group or, with `leave`, goes back to the original sound.
+    pub async fn change_language_group(
+        &self,
+        conversation: &Conversation,
+        from: &Participant,
+        group: &str,
+        leave: bool,
+        callbacks: &CallbackLinks,
+    ) -> Result<String> {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let (action, link, status) = if leave {
+            (
+                "POST leaveMeetingGroup",
+                "leaveMeetingGroup",
+                "leaveMeetingGroupStatus",
+            )
+        } else {
+            (
+                "POST joinMeetingGroup",
+                "joinMeetingGroup",
+                "joinMeetingGroupStatus",
+            )
+        };
+        let status_url = callbacks.conversation(status);
+        let build = if leave {
+            interpretation::leave_group_body
+        } else {
+            interpretation::join_group_body
+        };
+        let body = build(from.wire(), group, &status_url, &operation_id);
+        self.send(action, Method::Post, conversation.link(link)?, Some(body))
+            .await?;
         Ok(operation_id)
     }
 
@@ -1832,6 +1989,53 @@ pub fn join_content_share_body(from: &Participant, callbacks: &CallbackLinks) ->
     })
 }
 
+/// Shares content with everybody in the call (`ADD_CONTENT_SHARING_MODALITY`).
+pub fn share_content_body(
+    from: &Participant,
+    identifier: &str,
+    callbacks: &CallbackLinks,
+) -> Value {
+    json!({
+        "participants": {"from": from.wire(), "to": []},
+        "contentSharing": {
+            "identifier": identifier,
+            "subject": null,
+            "sessionState": null,
+            "sequenceNumber": 1,
+            "links": content_share_links(callbacks),
+        },
+        "links": link_map(&["addModalitySuccess", "addModalityFailure"], |name| {
+            callbacks.conversation(name)
+        }),
+    })
+}
+
+/// Tells everybody the address of the shared board (`UPDATE_SESSION_STATE_CONTENT_SHARING`).
+pub fn board_state_body(from: &Participant, sequence: u32, address: &BoardAddress) -> Value {
+    let mut state = json!({"url": address.url});
+    if let Some(data) = &address.pass_through {
+        state["passThrough"] = json!(data);
+    }
+    json!({
+        "operationId": uuid::Uuid::new_v4().to_string(),
+        "sessionUpdateSequenceNumber": sequence,
+        "sessionState": state.to_string(),
+        "participants": {"from": from.wire()},
+    })
+}
+
+/// Ends content that we share (`DELETE_CONTENT_SHARING`).
+pub fn end_content_share_body(from: &Participant) -> Value {
+    json!({
+        "contentSharingTransactionEnd": {
+            "code": 0,
+            "subCode": 0,
+            "phrase": "CallEndReasonLocalUserInitiated",
+        },
+        "participants": {"from": from.wire()},
+    })
+}
+
 /// Tells joined content where to reach us now (`UPDATE_CONTENT_SHARING_NOTIFICATION_LINKS`).
 pub fn content_share_links_body(from: &Participant, callbacks: &CallbackLinks) -> Value {
     json!({
@@ -1948,6 +2152,10 @@ pub fn raise_hand_body(from: Value, sequence_number: u32, skin_tone: Option<u8>)
 
 pub fn remove_states_body(from: Value, sequence_number: u32, state_ids: &[String]) -> Value {
     json!({"from": from, "sequenceNumber": sequence_number, "scope": "specified", "stateIds": state_ids})
+}
+
+pub fn stop_together_for_all_body(from: Value, sequence_number: u32) -> Value {
+    json!({"from": from, "sequenceNumber": sequence_number, "scope": "all", "stateType": crate::together::TOGETHER_STATE})
 }
 
 pub fn remove_all_hands_body(from: Value, sequence_number: u32) -> Value {

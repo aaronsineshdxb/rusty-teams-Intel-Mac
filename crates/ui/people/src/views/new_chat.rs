@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use app_ui_kit::spoken::{SpokenControl as _, announcement, joined, read_heading, read_text};
+use app_ui_kit::suggestions::{SuggestionList, Suggestions as _};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Align, POPUP_PRIORITY, Placement, Positioner};
 use gpui_kit::component::ElementExt as _;
@@ -20,11 +22,13 @@ use super::switcher::clamp_highlight;
 use super::widgets::icon;
 use crate::active_locale::localized_input;
 use crate::app_state::AppState;
-use crate::data::{self, Directory, Person};
+use crate::data::{Directory, Person, is_one_on_one, other_members};
 use crate::i18n::{tr, tr_with};
 use crate::runtime;
 use crate::theme::{self, ElevatedSurface as _};
 
+/// A screen reader reads what is said after it was told about it.
+const CHANGE_KEPT: Duration = Duration::from_secs(5);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const SUGGESTED_LIMIT: usize = 6;
 const RESULT_LIMIT: usize = 8;
@@ -56,10 +60,19 @@ pub fn find_people(app: &Entity<AppState>, query: &str, cx: &App) -> Task<Vec<Pi
                 .collect(),
         );
     }
-    let Some(engine) = state.engine.clone() else {
-        return Task::ready(Vec::new());
-    };
     let query = query.to_owned();
+    let Some(engine) = state.engine.clone() else {
+        let Some(session) = state.personal_session.clone() else {
+            return Task::ready(Vec::new());
+        };
+        let receiver = runtime::spawn(async move {
+            let people = chatsvc::personal::search_people(&session, &query).await;
+            (people.unwrap_or_default().into_iter())
+                .map(pick_from_personal)
+                .collect()
+        });
+        return cx.background_spawn(async move { receiver.await.unwrap_or_default() });
+    };
     let receiver = runtime::spawn(async move {
         let users = engine.search_people(&query).await.unwrap_or_default();
         users
@@ -143,27 +156,51 @@ fn enter_action(query_is_empty: bool, chip_count: usize, has_highlighted: bool) 
     }
 }
 
-fn people_in(chats: &[ChatRecord], me: Option<&Person>, one_on_one_only: bool) -> Vec<Pick> {
+/// Someone in the chats, not copied: a large account has thousands of them, and a list shows a few.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KnownPerson<'a> {
+    user_id: &'a str,
+    name: &'a str,
+}
+
+impl KnownPerson<'_> {
+    /// `lowercase` is part of the name, in any case.
+    fn is_named(&self, lowercase: &str) -> bool {
+        self.name.to_lowercase().contains(lowercase)
+    }
+}
+
+/// Everyone in the chats once, latest chat first, with the name from that chat.
+fn known_people<'a>(
+    chats: &'a [ChatRecord],
+    me: Option<&'a Person>,
+    one_on_one_only: bool,
+) -> impl Iterator<Item = KnownPerson<'a>> {
     let mut ordered: Vec<&ChatRecord> = chats
         .iter()
-        .filter(|chat| !one_on_one_only || data::is_one_on_one(chat))
+        .filter(|chat| !one_on_one_only || is_one_on_one(chat))
         .collect();
     ordered.sort_by_key(|chat| std::cmp::Reverse(chat.last_message_at));
     let mut seen = HashSet::new();
     ordered
         .into_iter()
-        .flat_map(|chat| data::others(chat, me))
-        .filter_map(|(user_id, name)| {
-            let user_id = user_id.filter(|user_id| seen.insert(user_id.clone()))?;
-            Some(Pick {
-                user_id,
-                name,
-                mail: None,
-                aliases: Vec::new(),
-                organization: None,
-            })
+        .flat_map(move |chat| other_members(chat, me))
+        .filter_map(move |member| {
+            let user_id = member.user_id.as_deref()?;
+            let name = member.display_name.as_str();
+            seen.insert(user_id)
+                .then_some(KnownPerson { user_id, name })
         })
-        .collect()
+}
+
+fn pick_from_known(known: KnownPerson<'_>) -> Pick {
+    Pick {
+        user_id: known.user_id.to_owned(),
+        name: known.name.to_owned(),
+        mail: None,
+        aliases: Vec::new(),
+        organization: None,
+    }
 }
 
 fn not_chosen(pick: &Pick, me: Option<&Person>, chosen: &[Pick]) -> bool {
@@ -171,11 +208,14 @@ fn not_chosen(pick: &Pick, me: Option<&Person>, chosen: &[Pick]) -> bool {
         && chosen.iter().all(|chip| chip.user_id != pick.user_id)
 }
 
+fn is_offered(user_id: &str, excluded: &[String], bots: bool) -> bool {
+    !excluded.iter().any(|id| id == user_id) && (bots || !user_id.starts_with(BOT_PREFIX))
+}
+
 fn without_excluded(picks: Vec<Pick>, excluded: &[String], bots: bool) -> Vec<Pick> {
     picks
         .into_iter()
-        .filter(|pick| !excluded.contains(&pick.user_id))
-        .filter(|pick| bots || !pick.user_id.starts_with(BOT_PREFIX))
+        .filter(|pick| is_offered(&pick.user_id, excluded, bots))
         .collect()
 }
 
@@ -185,38 +225,42 @@ pub fn suggested_people(
     chosen: &[Pick],
     limit: usize,
 ) -> Vec<Pick> {
-    people_in(chats, me, true)
-        .into_iter()
+    known_people(chats, me, true)
+        .map(pick_from_known)
         .filter(|pick| not_chosen(pick, me, chosen))
         .take(limit)
         .collect()
 }
 
-fn matches_query(pick: &Pick, query: &str) -> bool {
-    let needle = query.trim().to_lowercase();
-    pick.name.to_lowercase().contains(&needle)
+fn needle_of(query: &str) -> String {
+    query.trim().to_lowercase()
+}
+
+fn matches_needle(pick: &Pick, needle: &str) -> bool {
+    pick.name.to_lowercase().contains(needle)
         || pick
             .mail
             .as_ref()
-            .is_some_and(|mail| mail.to_lowercase().contains(&needle))
+            .is_some_and(|mail| mail.to_lowercase().contains(needle))
         || pick
             .aliases
             .iter()
-            .any(|alias| alias.to_lowercase().contains(&needle))
+            .any(|alias| alias.to_lowercase().contains(needle))
 }
 
 pub fn search_results(
-    known: Vec<Pick>,
+    known: impl IntoIterator<Item = Pick>,
     remote: Vec<Pick>,
     query: &str,
     me: Option<&Person>,
     chosen: &[Pick],
     limit: usize,
 ) -> Vec<Pick> {
+    let needle = needle_of(query);
     let mut seen = HashSet::new();
     known
         .into_iter()
-        .filter(|pick| matches_query(pick, query))
+        .filter(|pick| matches_needle(pick, &needle))
         .chain(remote)
         .filter(|pick| not_chosen(pick, me, chosen) && seen.insert(pick.user_id.clone()))
         .take(limit)
@@ -257,6 +301,10 @@ fn result_title(pick: &Pick) -> String {
     } else {
         pick.name.clone()
     }
+}
+
+fn result_label(pick: &Pick) -> String {
+    joined([result_title(pick), pick_detail(pick)])
 }
 
 fn known_mail(pick: &Pick, demo: bool) -> Option<String> {
@@ -567,13 +615,28 @@ fn pick_from_candidate(candidate: MentionCandidate) -> Option<Pick> {
     }
 }
 
-pub(super) fn pick_from_person(person: PersonCandidate) -> Pick {
+fn pick_from_person(person: PersonCandidate) -> Pick {
     Pick {
         user_id: person.user_id,
         name: person.display_name,
         mail: person.mail,
         aliases: Vec::new(),
         organization: None,
+    }
+}
+
+/// Who was picked or taken out last. The focus stays in the text, so a screen reader is told.
+#[derive(Default)]
+struct LastChange {
+    /// The same words can be said twice, as another announcement.
+    count: usize,
+    words: String,
+}
+
+impl LastChange {
+    fn announcement(&self) -> Option<impl IntoElement> {
+        (!self.words.is_empty())
+            .then(|| announcement(("people-field-change", self.count), self.words.clone()))
     }
 }
 
@@ -599,6 +662,7 @@ pub struct NewChatDraft {
     seen: HashMap<String, Pick>,
     highlighted: usize,
     popup_open: bool,
+    last_change: LastChange,
     searching: bool,
     search_failed: bool,
     /// True after a directory lookup that can match mail or UPN. Suggestions alone do not count.
@@ -638,6 +702,7 @@ impl NewChatDraft {
             seen: HashMap::new(),
             highlighted: 0,
             popup_open: true,
+            last_change: LastChange::default(),
             searching: false,
             search_failed: false,
             directory_ok: false,
@@ -781,14 +846,17 @@ impl NewChatDraft {
         {
             remote.insert(0, pick);
         }
-        let known = without_excluded(
-            people_in(&state.sidebar.chats, me, false),
-            &self.excluded,
-            self.bots,
-        );
+        let known = || {
+            known_people(&state.sidebar.chats, me, false)
+                .filter(|known| is_offered(known.user_id, &self.excluded, self.bots))
+        };
+        let needle = needle_of(&query);
         let remote = without_excluded(remote, &self.excluded, self.bots);
         let mut found = search_results(
-            known.clone(),
+            // `search_results` checks the name again: this only keeps the others from being copied.
+            known()
+                .filter(|known| known.is_named(&needle))
+                .map(pick_from_known),
             remote.clone(),
             &query,
             me,
@@ -813,16 +881,18 @@ impl NewChatDraft {
                 &self.excluded,
                 self.bots,
             );
-            if let Some(exact) = known
-                .iter()
-                .chain(remote.iter())
-                .chain(remembered.iter())
+            // Outside the demo a person in the chats has no address, only a name that can be one.
+            if let Some(exact) = known()
+                .filter(|known| demo || known.name.eq_ignore_ascii_case(&query))
+                .map(pick_from_known)
+                .chain(remote.iter().cloned())
+                .chain(remembered)
                 .find(|pick| {
                     pick_covers_email(pick, &query, demo) && not_chosen(pick, me, &self.chips)
                 })
                 && !found.iter().any(|pick| pick.user_id == exact.user_id)
             {
-                found.insert(0, remembered_exact_match(exact, &remote));
+                found.insert(0, remembered_exact_match(&exact, &remote));
                 found.truncate(RESULT_LIMIT);
             }
         }
@@ -846,7 +916,7 @@ impl NewChatDraft {
     }
 
     fn popup_visible(&self, cx: &App) -> bool {
-        self.popup_open && (!self.results(cx).is_empty() || !self.query_text(cx).is_empty())
+        self.popup_open && (!self.query_text(cx).is_empty() || !self.results(cx).is_empty())
     }
 
     fn on_query_event(
@@ -1104,6 +1174,8 @@ impl NewChatDraft {
             self.allow_email_invite,
         );
         if !taken {
+            let words = tr_with("new_chat.picked", &[("name", &pick.name)]);
+            self.say_change(words, cx);
             self.chips.push(pick);
         }
         self.query
@@ -1115,9 +1187,28 @@ impl NewChatDraft {
         cx.emit(NewChatEvent::Changed);
     }
 
+    fn say_change(&mut self, words: String, cx: &mut Context<Self>) {
+        self.last_change.count += 1;
+        self.last_change.words = words;
+        let said = self.last_change.count;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHANGE_KEPT).await;
+            this.update(cx, |this, cx| {
+                if this.last_change.count == said {
+                    this.last_change.words.clear();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.chips.len() && !self.locked {
-            self.chips.remove(index);
+            let removed = self.chips.remove(index);
+            let words = tr_with("new_chat.unpicked", &[("name", &removed.name)]);
+            self.say_change(words, cx);
             self.highlighted = 0;
             cx.emit(NewChatEvent::Changed);
             cx.notify();
@@ -1170,6 +1261,7 @@ impl NewChatDraft {
         h_flex()
             .id(ElementId::Name(format!("new-chat-chip-{index}").into()))
             .debug_selector(move || chip_selector(index))
+            .group_named(chip.name.clone())
             .h(px(26.))
             // A long name is cut short in a field narrower than the chip.
             .max_w_full()
@@ -1200,6 +1292,7 @@ impl NewChatDraft {
                         format!("new-chat-chip-remove-{index}").into(),
                     ))
                     .debug_selector(move || chip_remove_selector(index))
+                    .button_named(tr_with("team_page.remove", &[("name", &chip.name)]))
                     .size(px(CHIP_REMOVE_SIZE))
                     // In a chip cut short only the name gives way.
                     .flex_none()
@@ -1210,21 +1303,37 @@ impl NewChatDraft {
                     .cursor_pointer()
                     .hover(|button| button.bg(theme::row_hover()))
                     .child(icon(IconName::Close, 12., theme::text_muted()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove(index, cx))),
+                    .map(|button| match self.locked {
+                        true => button.on_press_nothing(),
+                        false => button
+                            .on_press(cx.listener(move |this, _, _, cx| this.remove(index, cx))),
+                    }),
             )
     }
 
-    fn render_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.popup_visible(cx) {
+    fn render_popup(
+        &self,
+        results: Vec<Pick>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let query = self.query_text(cx);
+        if !self.popup_open || (query.is_empty() && results.is_empty()) {
             return None;
         }
-        let results = self.results(cx);
-        let query = self.query_text(cx);
         let directory = &self.app.read(cx).directory;
         let label = if query.is_empty() {
             tr("new_chat.suggested")
         } else {
             tr("new_chat.people")
+        };
+        let results_empty = results.is_empty();
+        let row_for_enter = self.row_for_enter(&results, window, cx);
+        let suggestions = SuggestionList {
+            name: label.clone(),
+            count: results.len(),
+            highlighted: row_for_enter,
+            spoken: row_for_enter.map_or_else(String::new, |row| result_label(&results[row])),
         };
         let rows = results.into_iter().enumerate().map(|(index, pick)| {
             let detail = pick_detail(&pick);
@@ -1244,6 +1353,7 @@ impl NewChatDraft {
                     row.bg(theme::popup_hover())
                 })
                 .hover(|row| row.bg(theme::popup_hover()))
+                .suggestion_row(result_label(&pick), index, row_for_enter == Some(index))
                 .child(person_avatar(
                     directory,
                     avatar_user_id(&pick),
@@ -1271,19 +1381,18 @@ impl NewChatDraft {
                             )
                         }),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_press(cx.listener(move |this, _, window, cx| {
                     this.add(chosen.clone(), window, cx);
                 }))
         });
         let note = |text: String, color: Hsla| {
-            div()
+            read_text("new-chat-note", text)
+                .aria_live_polite()
                 .px(px(6.))
                 .py(px(8.))
                 .text_size(theme::text_small())
                 .text_color(color)
-                .child(text)
         };
-        let results_empty = self.results(cx).is_empty();
         let panel = v_flex()
             .id("new-chat-popup")
             .debug_selector(|| PEOPLE_POPUP_TAG.into())
@@ -1293,7 +1402,7 @@ impl NewChatDraft {
             .flyout_surface()
             .occlude()
             .when(!results_empty, |popup| {
-                popup.child(
+                popup.suggestion_list(suggestions).child(
                     div()
                         .px(px(6.))
                         .pb(px(4.))
@@ -1353,7 +1462,20 @@ impl NewChatDraft {
         )
     }
 
-    fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The row that Enter adds. After a pick Enter moves on, whatever row is highlighted.
+    fn row_for_enter(&self, results: &[Pick], window: &Window, cx: &App) -> Option<usize> {
+        let is_known = self.highlighted < results.len();
+        let action = enter_action(self.query_text(cx).is_empty(), self.chips.len(), is_known);
+        let adds = action == EnterAction::Add && self.query.focus_handle(cx).is_focused(window);
+        adds.then_some(self.highlighted)
+    }
+
+    fn render_bar(
+        &self,
+        popup: Option<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut chips = self
             .chips
             .iter()
@@ -1405,6 +1527,7 @@ impl NewChatDraft {
             .items_center()
             .child(lead)
             .children(chips)
+            .children(self.last_change.announcement())
             .child(
                 div()
                     .flex_1()
@@ -1419,11 +1542,7 @@ impl NewChatDraft {
                     })
                     .child(Input::new(&self.query).appearance(false).bordered(false)),
             )
-            .children(if self.form_field {
-                None
-            } else {
-                self.render_popup(cx)
-            })
+            .children(popup)
     }
 
     fn render_name_row(&self, window: &Window, cx: &App) -> Option<impl IntoElement> {
@@ -1488,18 +1607,16 @@ impl NewChatDraft {
                         .child(icon(IconName::MessageSquare, 32., theme::accent_text())),
                 )
                 .child(
-                    div()
+                    read_heading("new-chat-title", tr("new_chat.starting_title"))
                         .pt(px(8.))
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(tr("new_chat.starting_title")),
+                        .text_color(theme::text()),
                 )
                 .child(
-                    div()
+                    read_text("new-chat-hint", tr("new_chat.starting_hint"))
                         .text_size(theme::text_label())
-                        .text_color(theme::text_muted())
-                        .child(tr("new_chat.starting_hint")),
+                        .text_color(theme::text_muted()),
                 )
                 .into_any_element(),
             [chip] => column
@@ -1517,10 +1634,9 @@ impl NewChatDraft {
                         .child(chip.name.clone()),
                 )
                 .child(
-                    div()
+                    read_text("new-chat-hint", tr("new_chat.no_messages"))
                         .text_size(theme::text_small())
-                        .text_color(theme::text_muted())
-                        .child(tr("new_chat.no_messages")),
+                        .text_color(theme::text_muted()),
                 )
                 .into_any_element(),
             chips => {
@@ -1536,13 +1652,12 @@ impl NewChatDraft {
                         )
                     })
                     .child(
-                        div()
-                            .text_size(theme::text_label())
-                            .text_color(theme::text_muted())
-                            .child(tr_with(
-                                "new_chat.new_group",
-                                &[("count", &chips.len().to_string())],
-                            )),
+                        read_text(
+                            "new-chat-hint",
+                            tr_with("new_chat.new_group", &[("count", &chips.len().to_string())]),
+                        )
+                        .text_size(theme::text_label())
+                        .text_color(theme::text_muted()),
                     )
                     .into_any_element()
             }
@@ -1552,10 +1667,11 @@ impl NewChatDraft {
 
 impl Render for NewChatDraft {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let results = self.results(cx);
         let faces: Vec<String> = self
             .chips
             .iter()
-            .chain(self.results(cx).iter())
+            .chain(&results)
             .filter(|pick| !is_email_invite(pick))
             .map(|pick| pick.user_id.clone())
             .collect();
@@ -1563,6 +1679,13 @@ impl Render for NewChatDraft {
         cx.defer(move |cx| {
             app.update(cx, |state, cx| state.request_avatars(faces, cx));
         });
+        let popup = self.render_popup(results, window, cx);
+        // In a form the list has its own place below the field.
+        let (popup_in_bar, popup_below) = if self.form_field {
+            (None, popup)
+        } else {
+            (popup, None)
+        };
         v_flex()
             .relative()
             .debug_selector(|| PEOPLE_FIELD_TAG.into())
@@ -1603,12 +1726,8 @@ impl Render for NewChatDraft {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.render_bar(window, cx))
-            .children(if self.form_field {
-                self.render_popup(cx)
-            } else {
-                None
-            })
+            .child(self.render_bar(popup_in_bar, window, cx))
+            .children(popup_below)
             .children(self.render_name_row(window, cx))
     }
 }
@@ -1622,8 +1741,8 @@ mod tests {
 
     use super::{
         EnterAction, Pick, chip_already_chosen, composer_placeholder, email_invite_pick,
-        enter_action, fill_pick_from_lookup, merge_remote, pick_detail, remembered_exact_match,
-        result_title, search_results, suggested_people,
+        enter_action, fill_pick_from_lookup, known_people, merge_remote, pick_detail,
+        remembered_exact_match, result_title, search_results, suggested_people,
     };
     use crate::data::{Person, existing_group, existing_one_on_one};
 
@@ -1701,6 +1820,19 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|pick| pick.user_id.as_str()).collect();
         assert_eq!(ids, ["ann", "anna"]);
         assert_eq!(found[0].name, "Ann Local");
+    }
+
+    #[test]
+    fn a_person_goes_by_the_name_of_their_latest_chat() {
+        let chats = [
+            chat("19:old", "group", &[("me", "Me"), ("ann", "Ann Old")], 1),
+            chat("19:new", "group", &[("me", "Me"), ("ann", "Ann New")], 9),
+        ];
+        let me = me();
+        let found: Vec<(&str, &str)> = known_people(&chats, Some(&me), false)
+            .map(|known| (known.user_id, known.name))
+            .collect();
+        assert_eq!(found, [("ann", "Ann New")]);
     }
 
     #[test]
@@ -1978,6 +2110,67 @@ mod tests {
                 })
                 .unwrap()
             })
+        }
+
+        #[gpui_kit::test]
+        fn a_search_in_the_chats_keeps_names_exclusions_and_exact_emails(cx: &mut TestAppContext) {
+            let (handle, draft) = open(cx);
+            let app = draft.read_with(cx, |draft, _| draft.app.clone());
+            app.update(cx, |state, _| {
+                state.mode.demo = false;
+                state.sidebar.chats = vec![
+                    super::chat("19:a", "group", &[("me", "Me"), ("ann", "Ann Old")], 1),
+                    super::chat("19:b", "group", &[("me", "Me"), ("ann", "Ann New")], 9),
+                    super::chat("19:c", "group", &[("me", "Me"), ("28:bot", "Ann Bot")], 8),
+                    super::chat("19:d", "group", &[("me", "Me"), ("bea", "Ann Bea")], 7),
+                    super::chat("19:e", "oneOnOne", &[("me", "Me"), ("cy", "cy@x.test")], 6),
+                ];
+                state.directory.me = Some(super::me());
+            });
+            cx.update_window(handle, |_, window, cx| {
+                let mut found = |query: &str, remote: Vec<super::Pick>, cx: &mut gpui_kit::App| {
+                    draft.update(cx, |draft, cx| {
+                        draft.search_for(query, window, cx);
+                        draft.remote = remote;
+                        let found = draft.results(cx).into_iter();
+                        found
+                            .map(|pick| (pick.user_id, pick.name))
+                            .collect::<Vec<_>>()
+                    })
+                };
+                let person = |id: &str, name: &str| (id.to_owned(), name.to_owned());
+                let (ann, bea) = (person("ann", "Ann New"), person("bea", "Ann Bea"));
+                let bot = person("28:bot", "Ann Bot");
+                assert_eq!(found(" ANN ", vec![], cx), [ann.clone(), bot, bea.clone()]);
+                // The name of an older chat finds nobody, but the directory still can.
+                assert_eq!(found("old", vec![], cx), []);
+                let remote = vec![super::pick("ann", "Ann Old", None)];
+                assert_eq!(found("old", remote, cx), [person("ann", "Ann Old")]);
+                assert_eq!(found("CY@x.test", vec![], cx), [person("cy", "cy@x.test")]);
+                let chats = app.read(cx).sidebar.chats.clone();
+                app.update(cx, |state, _| {
+                    for index in 0..9u32 {
+                        let (id, name) = (format!("other{index}"), format!("{index}cy@x.test"));
+                        let members = [("me", "Me"), (id.as_str(), name.as_str())];
+                        let newer = super::chat(&format!("19:{id}"), "group", &members, 20 + index);
+                        state.sidebar.chats.push(newer);
+                    }
+                });
+                let exact = found("CY@x.test", vec![], cx);
+                assert_eq!(exact.len(), super::super::RESULT_LIMIT);
+                assert_eq!(exact[0], person("cy", "cy@x.test"), "past the limit");
+                app.update(cx, |state, _| state.sidebar.chats = chats);
+                draft.update(cx, |draft, _| {
+                    draft.bots = false;
+                    draft.excluded = vec!["bea".into()];
+                });
+                assert_eq!(found("ann", vec![], cx), [ann]);
+                draft.update(cx, |draft, _| {
+                    draft.chips = vec![super::pick("ann", "Ann", None)]
+                });
+                assert_eq!(found("ann", vec![], cx), []);
+            })
+            .unwrap();
         }
 
         #[gpui_kit::test]

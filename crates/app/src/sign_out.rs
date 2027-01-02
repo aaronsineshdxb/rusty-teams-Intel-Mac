@@ -141,6 +141,10 @@ fn confirm_with(
         let other_account = tr_with("sign_out.other_account", &accounts);
         description = format!("{other_account}\n\n{description}");
     }
+    let email = &state.read(cx).own_email;
+    if crate::loaded_accounts::homes(cx).len() > 1 && !email.is_empty() {
+        description = format!("{email}\n\n{description}");
+    }
     if crate::loaded_accounts::any_in_call(cx) {
         description = format!("{description}\n\n{}", tr("sign_out.in_call"));
     }
@@ -520,6 +524,8 @@ fn remove_work_account(account: &Account, data_dir: &Path) -> Vec<String> {
                 .into_iter()
                 .map(|(path, error)| format!("{}: {error}", path.display())),
         );
+        #[cfg(target_os = "macos")]
+        running.extend(remove_web_stores(account, WORK_ALONE));
         if !running.is_empty() {
             return running;
         }
@@ -692,7 +698,12 @@ fn remove_account(account: &Account, data_dir: &Path) -> RemovalOutcome {
 /// Removes the session and the account's files of both contexts.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remove_account(account: &Account, data_dir: &Path) -> RemovalOutcome {
-    let running = stop_sign_in_browsers(account, BOTH_CONTEXTS);
+    #[cfg_attr(target_os = "linux", allow(unused_mut))]
+    let mut running = stop_sign_in_browsers(account, BOTH_CONTEXTS);
+    #[cfg(target_os = "macos")]
+    if running.is_empty() {
+        running = remove_web_stores(account, BOTH_CONTEXTS);
+    }
     if !running.is_empty() {
         // A running browser keeps the old session and signs the app back in, so removing
         // the caches now would only lose them again: leave everything for the next start.
@@ -1005,6 +1016,31 @@ fn remove_saved_credentials(targets: &[PathBuf]) {
     if receiver.recv_timeout(KEYRING_WAIT).is_err() {
         app_base::diagnostics::record("sign-out: the keyring did not answer, passwords may stay");
     }
+}
+
+/// What the page inside the app keeps, whether or not it is the one in use. Returns what stayed,
+/// if there was something: trouble in WebKit must not hold up who always used a browser.
+#[cfg(target_os = "macos")]
+fn remove_web_stores(account: &Account, contexts: &[TeamsContext]) -> Vec<String> {
+    use crate::account_session::{web_store, web_store_mark};
+    let stores: Vec<(String, PathBuf)> = contexts
+        .iter()
+        .map(|&context| {
+            let name = account.scoped(web_store(context)).into_owned();
+            (name, web_store_mark(account, context))
+        })
+        .collect();
+    let names: Vec<String> = stores.iter().map(|(name, _)| name.clone()).collect();
+    let left = webview::remove_stores(&names);
+    let mut failed = Vec::new();
+    for (name, mark) in stores {
+        if !left.contains(&name) {
+            let _ = std::fs::remove_file(mark);
+        } else if mark.exists() {
+            failed.push(format!("web store {name} not removed"));
+        }
+    }
+    failed
 }
 
 /// The managed sign-in browser profiles of `contexts` (Chromium and Firefox), their mode

@@ -1,9 +1,11 @@
 use app_ui_kit::layout::ISLAND_GAP;
+use calling::AcceptMode;
 use gpui_kit::component::{TitleBar, elevation, h_flex, input::InputState, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::actions::ToggleCallMute;
+use super::call_board::BoardView;
 use super::call_end_view::render_call_end;
 use super::call_people::PeopleSearch;
 use super::call_pop_out::on_share_view_keys;
@@ -13,8 +15,10 @@ use super::conversation::{CallChat, ConversationView, hosted_conversation};
 use super::image_viewer_host::ImageViewerHost;
 use super::prejoin_view::PrejoinView;
 use super::shortcuts::{
-    HangUpCall, OpenLobbyList, PushToTalk, ToggleCallCamera, ToggleCallFullscreen, ToggleCallHand,
-    ToggleCallShare, ToggleCallSpeaker, ends_push_to_talk, push_to_talk_modifier_held,
+    AcceptAudioCall, AcceptCall, DeclineCall, GoToShareBar, HangUpCall, JoinMeetingFromToast,
+    OpenLobbyList, PushToTalk, ToggleBackgroundBlur, ToggleCallCamera, ToggleCallFullscreen,
+    ToggleCallHand, ToggleCallShare, ToggleCallSpeaker, ToggleLiveCaptions, ends_push_to_talk,
+    push_to_talk_modifier_held,
 };
 use super::title_bar::{TITLE_BAR_HEIGHT, app_icon_image};
 use crate::app_state::AppState;
@@ -48,6 +52,7 @@ pub struct CallWindowView {
     call_chat: Option<(CallChat, Entity<ConversationView>)>,
     image_viewer: Entity<ImageViewerHost>,
     prejoin: Option<Entity<PrejoinView>>,
+    board: Option<Entity<BoardView>>,
     people_search: Option<(Entity<InputState>, Subscription)>,
     fullscreen: bool,
     was_fullscreen: bool,
@@ -97,6 +102,7 @@ impl CallWindowView {
             call_chat: None,
             image_viewer,
             prejoin: None,
+            board: None,
             people_search: None,
             fullscreen: false,
             was_fullscreen: false,
@@ -145,6 +151,38 @@ impl CallWindowView {
             }
             (None, _) => self.prejoin = None,
         }
+    }
+
+    /// The board for the stage. It stays loaded while the stage shows something else.
+    fn sync_board(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<BoardView>> {
+        let Some(wanted) = self.app.read(cx).shared_board() else {
+            self.board = None;
+            return None;
+        };
+        let open = self.board.take();
+        let open = open.filter(|board| board.read(cx).shows(&wanted));
+        let board = match open {
+            Some(board) => {
+                board.update(cx, |board, cx| board.follow(cx));
+                board
+            }
+            None => {
+                let app = self.app.clone();
+                cx.new(|cx| BoardView::new(app, wanted, window, cx))
+            }
+        };
+        self.board = Some(board.clone());
+        let on_stage = self.app.read(cx).call.as_ref().is_some_and(|call| {
+            call.model.screen_sharer.is_none() && call.model.hold == calling::HoldState::Active
+        });
+        if !on_stage {
+            board.read(cx).hide(window, cx);
+        }
+        (on_stage && !board.read(cx).failed()).then_some(board)
     }
 
     fn sync_people_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -305,12 +343,27 @@ fn title_bar(
         )
 }
 
-fn call_action<A: Action>(
+pub(super) fn call_action<A: Action>(
     app: &Entity<AppState>,
     action: fn(&mut AppState, &mut Context<AppState>),
 ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
     let app = app.clone();
     move |_, _, cx| app.update(cx, |state, cx| action(state, cx))
+}
+
+/// On a Mac these keys do something else, but not while a call comes in or right after it.
+fn accept_action<A: Action>(
+    app: &Entity<AppState>,
+    mode: AcceptMode,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let app = app.clone();
+    move |_, _, cx| {
+        if app.read(cx).call_coming() {
+            app.update(cx, |state, cx| state.accept_ringing_call(mode, cx));
+        } else {
+            cx.propagate();
+        }
+    }
 }
 
 fn leave_or_dismiss(app: &Entity<AppState>, pending_id: Option<u64>, cx: &mut App) -> bool {
@@ -347,6 +400,7 @@ impl Render for CallWindowView {
         self.sync_call_chat(window, cx);
         self.sync_prejoin(window, cx);
         self.sync_people_search(window, cx);
+        let board = self.sync_board(window, cx);
         let state = self.app.read(cx);
         let fullscreen = state.call_fullscreen();
         let open_dialogs = [
@@ -356,6 +410,10 @@ impl Render for CallWindowView {
                 .as_ref()
                 .is_some_and(|call| call.options_dialog.is_some()),
             state.call.as_ref().is_some_and(super::share_panel::is_open),
+            state
+                .call
+                .as_ref()
+                .is_some_and(super::share_camera::is_open),
             state
                 .call
                 .as_ref()
@@ -391,6 +449,7 @@ impl Render for CallWindowView {
             fullscreen,
             call_width,
             people_search.as_ref(),
+            board.map(|board| board.into_any_element()),
         )
         .or_else(|| render_call_end(&self.app, state))
         .or_else(|| {
@@ -439,6 +498,10 @@ impl Render for CallWindowView {
                 &self.app,
                 AppState::toggle_call_share,
             ))
+            .on_action(call_action::<GoToShareBar>(
+                &self.app,
+                AppState::go_to_share_bar,
+            ))
             .on_action(call_action::<ToggleCallHand>(
                 &self.app,
                 AppState::toggle_call_hand,
@@ -450,6 +513,27 @@ impl Render for CallWindowView {
             .on_action(call_action::<OpenLobbyList>(
                 &self.app,
                 AppState::open_call_lobby_list,
+            ))
+            .on_action(call_action::<ToggleBackgroundBlur>(
+                &self.app,
+                AppState::toggle_call_background_blur,
+            ))
+            .on_action(call_action::<ToggleLiveCaptions>(
+                &self.app,
+                AppState::toggle_call_captions,
+            ))
+            .on_action(accept_action::<AcceptCall>(&self.app, AcceptMode::Video))
+            .on_action(accept_action::<AcceptAudioCall>(
+                &self.app,
+                AcceptMode::Audio,
+            ))
+            .on_action(call_action::<DeclineCall>(
+                &self.app,
+                AppState::decline_ringing_call,
+            ))
+            .on_action(call_action::<JoinMeetingFromToast>(
+                &self.app,
+                AppState::join_latest_meeting_toast,
             ))
             .on_action(call_action::<ToggleCallFullscreen>(
                 &self.app,
@@ -481,5 +565,91 @@ impl Render for CallWindowView {
             )
             .children(stage_overlay)
             .child(self.image_viewer.clone())
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use gpui_kit::{Action, AppContext as _, TestAppContext, VisualTestContext};
+
+    use super::{
+        AcceptAudioCall, AcceptCall, AppState, CallWindowView, DeclineCall, ToggleBackgroundBlur,
+        ToggleLiveCaptions,
+    };
+
+    #[gpui_kit::test]
+    fn the_keys_for_calls_work_in_the_call_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The test call answers from its own network thread.
+        cx.executor().allow_parking();
+        let app = cx.new(|_| {
+            AppState::new(
+                std::sync::Arc::new(store::Store::open_in_memory().unwrap()),
+                crate::app_state::Mode {
+                    demo: true,
+                    ..Default::default()
+                },
+            )
+        });
+        let shown = app.clone();
+        let (_, visual) =
+            cx.add_window_view(move |window, cx| CallWindowView::new(shown, window, cx));
+        let (handle, mut control) = calling::call_channel();
+        app.update(visual, |state, cx| {
+            state.start_test_call(cx);
+            let call = state.call.as_mut().unwrap();
+            call.commands = handle.commands.clone();
+            call.model.kind = crate::call::CallKind::Meeting;
+            call.model.state = calling::CallState::Connected {
+                since: std::time::Instant::now(),
+            };
+        });
+        let press = |visual: &mut VisualTestContext, action: Box<dyn Action>| {
+            visual.run_until_parked();
+            visual.update(|window, cx| window.dispatch_action(action, cx));
+            visual.run_until_parked();
+        };
+        let ringing =
+            |visual: &VisualTestContext| app.read_with(visual, |state, _| state.rings.is_ringing());
+
+        press(visual, Box::new(ToggleLiveCaptions));
+        let sent: Vec<_> = std::iter::from_fn(|| control.try_recv_command()).collect();
+        assert!(
+            sent.contains(&calling::CallCommand::SetCaptions(true)),
+            "{sent:?}"
+        );
+        let blurred = app.read_with(visual, |state, _| state.call_background.is_blur());
+        press(visual, Box::new(ToggleBackgroundBlur));
+        assert_ne!(
+            app.read_with(visual, |state, _| state.call_background.is_blur()),
+            blurred
+        );
+
+        app.update(visual, |state, cx| state.demo_incoming_ring(cx));
+        press(visual, Box::new(DeclineCall));
+        assert!(!ringing(visual));
+
+        // The running call goes on hold for the new one.
+        app.update(visual, |state, cx| state.demo_incoming_ring(cx));
+        press(visual, Box::new(AcceptAudioCall));
+        let sent: Vec<_> = std::iter::from_fn(|| control.try_recv_command()).collect();
+        assert!(
+            sent.contains(&calling::CallCommand::HoldForSwitch),
+            "{sent:?}"
+        );
+
+        app.update(visual, |state, cx| state.decline_ringing_call(cx));
+        for action in [
+            Box::new(AcceptCall) as Box<dyn Action>,
+            Box::new(AcceptAudioCall),
+        ] {
+            app.update(visual, |state, cx| {
+                state.call = None;
+                state.demo_incoming_ring(cx);
+            });
+            press(visual, action);
+            assert!(!ringing(visual));
+            assert!(app.read_with(visual, |state, _| state.call.is_some()));
+        }
     }
 }

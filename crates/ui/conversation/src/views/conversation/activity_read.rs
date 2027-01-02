@@ -25,7 +25,7 @@ impl ConversationView {
     }
 
     fn mark_activity_on_screen(&self, cx: &mut Context<Self>) {
-        if !self.window_active || self.covered || !self.shows_messages() {
+        if !self.window_active || self.covered || self.recap_only || !self.shows_messages() {
             return;
         }
         let (Some(conversation_id), Some(activity)) = (
@@ -56,15 +56,24 @@ impl ConversationView {
             .is_some_and(|(message, timeline)| end_shows(message, timeline))
     }
 
-    /// A post is one row with its replies, so its messages record their own place.
     fn message_bounds(&self, message_id: &str, cx: &App) -> Option<Bounds<Pixels>> {
         let rows = self.rows.borrow();
         let index = rows
             .iter()
             .position(|row| row.messages().any(|message| message.key == message_id))?;
-        match rows[index] {
+        self.bounds_in_row(message_id, index, cx)
+    }
+
+    /// A post is one row with its replies, so its messages record their own place.
+    pub(super) fn bounds_in_row(
+        &self,
+        message_id: &str,
+        row: usize,
+        cx: &App,
+    ) -> Option<Bounds<Pixels>> {
+        match self.rows.borrow().get(row)? {
             Row::Post(_) => self.post_message_bounds.borrow().get(message_id).copied(),
-            _ => self.scroller.read(cx).item_bounds(index),
+            _ => self.scroller.read(cx).item_bounds(row),
         }
     }
 }
@@ -204,12 +213,14 @@ mod tests {
                 loaded_orgs: |_| Vec::new(),
                 accounts: |_| Vec::new(),
                 show_account: |_, _| {},
+                set_org_on: |_, _, _, _| {},
                 can_add_account: |_| false,
                 add_account: |_| {},
                 activity_for: |state, cx| {
                     let TestActivity(owner, activity) = cx.global::<TestActivity>();
                     (owner == state).then(|| activity.clone())
                 },
+                open_activity: |_, _, _| None,
                 confirm_sign_out: |_, _, _| {},
                 quit_would_ask: |_| false,
                 request_quit: |_| {},

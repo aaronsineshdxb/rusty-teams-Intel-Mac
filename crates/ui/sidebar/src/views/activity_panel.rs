@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
+use app_ui_kit::list_cursor::{ListCursor, ListKey, RowSpot, TabStop as _, part_in_view};
 use app_ui_kit::render::elements::emoji_text;
+use app_ui_kit::spoken::{SpokenControl as _, joined, read_heading, read_text};
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -17,7 +19,7 @@ use store::Sidebar;
 use super::activity_menu::activity_menu;
 use super::avatar::person_avatar;
 use super::image_memory::bounded;
-use super::scroll_edge::{scroll_offset, with_top_edge};
+use super::scroll_edge::with_top_edge;
 use super::sidebar::SIDEBAR_SCROLL_DIVIDER;
 use super::widgets::{Corner, corner_badge, dot, icon, symbol};
 use crate::activity::{Entry, Filter, Kind, event_line};
@@ -31,6 +33,7 @@ use crate::chat_filter::{fewer_filters, more_filters};
 use crate::data::{Directory, ImageEntry, is_one_on_one};
 use crate::emoticons::picture;
 use crate::format;
+use crate::notice::truncated;
 use crate::people::resolve_names;
 use crate::rows::{custom_emoji_image, reaction_text};
 use crate::theme::{self, ElevatedSurface as _};
@@ -49,10 +52,14 @@ const RECAP_GLYPH_SIZE: f32 = 20.;
 const POLICY_ICON: IconName = IconName::TriangleAlert;
 const HEADER_HEIGHT: f32 = 30.;
 const EMPTY_HEIGHT: f32 = 84.;
-const FALLBACK_VIEWPORT: f32 = 900.;
+const LIST_PADDING: f32 = 12.;
 const VIEWPORT_MARGIN: f32 = 300.;
+const SPOKEN_DETAIL_LIMIT: usize = 120;
 const FILTER_KEY: &str = "activity_filter";
 pub const ACTIVITY_PROPOSALS_TAG: &str = "shell/islands/sidebar/activity-proposals";
+pub const ACTIVITY_CURSOR_TAG: &str = "shell/islands/sidebar/activity-cursor";
+const ENTRY_ROW: &str = "activity-row-";
+const PROPOSAL_ROW: &str = "activity-proposal-";
 
 pub enum ActivityPanelEvent {
     OpenSettings,
@@ -74,9 +81,14 @@ pub struct ActivityPanel {
     filter: Filter,
     more_filters_open: bool,
     scroll: ScrollHandle,
+    cursor: ListCursor,
+    /// Where the rows of the last frame lie.
+    spots: Vec<(SharedString, RowSpot)>,
     resolved_names: HashMap<String, String>,
     looked_up: HashSet<String>,
     waiting_images: HashSet<String>,
+    /// The person just did something that can leave the list empty.
+    say_empty: bool,
     _observations: [Subscription; 3],
 }
 
@@ -115,6 +127,9 @@ impl ActivityPanel {
                     AppEvent::Status => !this.waiting_images.is_empty(),
                     _ => false,
                 };
+                if matches!(event, AppEvent::Sidebar | AppEvent::Directory) {
+                    this.look_up_missing_names_again();
+                }
                 if activity_event(event) || retry {
                     cx.notify();
                 }
@@ -137,11 +152,20 @@ impl ActivityPanel {
             filter,
             more_filters_open: false,
             scroll: ScrollHandle::new(),
+            cursor: ListCursor::new(ACTIVITY_CURSOR_TAG, cx),
+            spots: Vec::new(),
             resolved_names: HashMap::new(),
             looked_up: HashSet::new(),
             waiting_images: HashSet::new(),
+            say_empty: false,
             _observations: observations,
         }
+    }
+
+    fn look_up_missing_names_again(&mut self) {
+        let resolved = &self.resolved_names;
+        self.looked_up
+            .retain(|user_id| resolved.contains_key(user_id));
     }
 
     fn open(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -185,6 +209,28 @@ impl ActivityPanel {
         cx.emit(event);
     }
 
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.cursor.key(event, &self.spots, window) else {
+            return;
+        };
+        cx.stop_propagation();
+        cx.notify();
+        if let ListKey::Press(row) = key {
+            self.open_row(&row, cx);
+        }
+    }
+
+    fn open_row(&mut self, row: &str, cx: &mut Context<Self>) {
+        if let Some(id) = row.strip_prefix(ENTRY_ROW) {
+            return self.open(id, cx);
+        }
+        let account = agent_api::account_store(self.app.read(cx), cx);
+        let mut proposals = agent_api::pending_proposals(&account, cx).into_iter();
+        if let Some(pending) = proposals.find(|pending| proposal_row_id(pending) == row) {
+            self.open_proposal(&pending, cx);
+        }
+    }
+
     fn filter_pill(&self, filter: Filter, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = filter == self.filter;
         div()
@@ -192,7 +238,8 @@ impl ActivityPanel {
                 format!("activity-filter-{}", filter.label()).into(),
             ))
             .h(px(24.))
-            .px(px(12.))
+            .px(px(10.))
+            .tab_stop_with_ring()
             .flex()
             .flex_none()
             .items_center()
@@ -201,7 +248,9 @@ impl ActivityPanel {
             .cursor_pointer()
             .text_size(theme::text_small())
             .when(selected, |pill| {
-                pill.bg(theme::accent()).text_color(theme::on_accent())
+                pill.bg(theme::accent())
+                    .text_color(theme::on_accent())
+                    .ring_on_accent()
             })
             .when(!selected, |pill| {
                 pill.bg(theme::surface_raised())
@@ -209,8 +258,12 @@ impl ActivityPanel {
                     .hover(|pill| pill.bg(theme::border_strong()))
             })
             .child(filter.label())
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .button_named(filter.label())
+            .aria_toggled(Toggled::from(selected))
+            .on_press(cx.listener(move |this, _, _, cx| {
                 this.filter = filter;
+                this.cursor.reset();
+                this.say_empty = true;
                 let _ = this.app.read(cx).store.set_meta(FILTER_KEY, filter.key());
                 cx.notify();
             }))
@@ -226,6 +279,7 @@ impl ActivityPanel {
         div()
             .id("activity-filter-more")
             .size(px(24.))
+            .tab_stop_with_ring()
             .flex()
             .flex_none()
             .items_center()
@@ -234,7 +288,7 @@ impl ActivityPanel {
             .cursor_pointer()
             .bg(theme::surface_raised())
             .hover(|pill| pill.bg(theme::border_strong()))
-            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .icon_button_named(label)
             .child(icon(
                 if open {
                     IconName::ChevronUp
@@ -244,7 +298,7 @@ impl ActivityPanel {
                 14.,
                 theme::text_soft(),
             ))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_press(cx.listener(|this, _, _, cx| {
                 this.more_filters_open = !this.more_filters_open;
                 cx.notify();
             }))
@@ -276,18 +330,18 @@ impl ActivityPanel {
                     .gap(px(4.))
                     .items_center()
                     .child(
-                        div()
+                        read_heading("activity-title", tr("rail.activity"))
                             .flex_1()
                             .text_size(theme::text_heading())
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme::text())
-                            .child(tr("rail.activity")),
+                            .text_color(theme::text()),
                     )
                     .child(
                         div()
                             .id("activity-mark-all-read")
-                            .px(px(8.))
+                            .px(px(6.))
                             .h(px(BUTTON_SIZE))
+                            .tab_stop_with_ring()
                             .flex()
                             .items_center()
                             .rounded(px(8.))
@@ -296,15 +350,19 @@ impl ActivityPanel {
                             .text_color(theme::accent_text())
                             .hover(|button| button.bg(theme::surface_raised()))
                             .child(tr("sidebar.mark_all_read"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .button_named(tr("sidebar.mark_all_read"))
+                            .on_press(cx.listener(|this, _, _, cx| {
+                                this.say_empty = true;
                                 this.activity
                                     .update(cx, |activity, cx| activity.mark_all_read(cx));
+                                cx.notify();
                             })),
                     )
                     .child(
                         div()
                             .id("activity-settings")
                             .size(px(BUTTON_SIZE))
+                            .tab_stop_with_ring()
                             .flex()
                             .flex_none()
                             .items_center()
@@ -313,7 +371,8 @@ impl ActivityPanel {
                             .cursor_pointer()
                             .hover(|button| button.bg(theme::surface_raised()))
                             .child(icon(IconName::Settings, 16., theme::text_muted()))
-                            .on_click(cx.listener(|_, _, _, cx| {
+                            .button_named(tr("activity.notification_settings"))
+                            .on_press(cx.listener(|_, _, _, cx| {
                                 cx.emit(ActivityPanelEvent::OpenSettings);
                             })),
                     ),
@@ -328,22 +387,36 @@ impl ActivityPanel {
             )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn mark_read(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.say_empty = true;
+        self.activity
+            .update(cx, |activity, cx| activity.mark_read(id, cx));
+    }
+
     fn row(
         &self,
         entry: &Entry,
-        text: RowText,
-        sidebar: &SidebarIndex<'_>,
-        recompute_headline: bool,
-        images: &mut ReactionImages<'_>,
-        today: NaiveDate,
-        offset: app_base::format::Zone,
-        panel: Entity<ActivityPanel>,
+        text: &RowText,
+        picture: Option<RowPicture>,
+        list: &RowList,
     ) -> AnyElement {
-        let activity = self.activity.clone();
         let (menu_app, menu_activity) = (self.app.clone(), self.activity.clone());
         let menu_entry = entry.clone();
-        let id = entry.id.clone();
+        let words = entry_words(entry, text, list);
+        // The menu is also around a row without a picture: it is part of the id of what is in it.
+        row_frame(words, text.height(), picture, list)
+            .context_menu(move |popup, window, cx| {
+                activity_menu(popup, &menu_app, &menu_activity, &menu_entry, window, cx)
+            })
+            .into_any_element()
+    }
+
+    fn picture(
+        &self,
+        entry: &Entry,
+        text: &RowText,
+        images: &mut ReactionImages<'_>,
+    ) -> RowPicture {
         let actor = entry.latest_actor();
         let avatar = if is_recap(entry) {
             recap_tile().into_any_element()
@@ -356,8 +429,9 @@ impl ActivityPanel {
                 actor.map_or("", |actor| actor.display_name(&self.resolved_names)),
                 AVATAR_SIZE,
             )
+            .into_any_element()
         };
-        let group = SharedString::from(format!("activity-row-group-{id}"));
+        let group = SharedString::from(format!("activity-row-group-{}", entry.id));
         let (marker, detail) = match (entry.kind, entry.glyphs.first()) {
             (Kind::Reaction, Some(glyph)) => images.render(glyph, detail(entry), group.clone()),
             _ => (
@@ -365,48 +439,30 @@ impl ActivityPanel {
                 detail_text(detail(entry)),
             ),
         };
-        let headline = if recompute_headline {
-            headline_with_index(entry, sidebar, &self.resolved_names)
-        } else {
-            text.headline
-        };
-        row_frame(RowParts {
-            element_id: format!("activity-row-{id}"),
-            avatar: avatar.into_any_element(),
+        RowPicture {
+            avatar,
             marker,
             group,
-            headline,
             headline_wraps: text.headline_wraps,
             alarming: is_alarming(entry),
             detail,
-            lines: text.lines,
-            unread: !entry.read,
-            time: format::list_time_label(entry.updated_at, today, offset),
-            mark_read: Rc::new({
-                let id = id.clone();
-                move |cx: &mut App| activity.update(cx, |activity, cx| activity.mark_read(&id, cx))
-            }),
-        })
-        .on_click(move |_, _, cx| panel.update(cx, |this, cx| this.open(&id, cx)))
-        .context_menu(move |popup, window, cx| {
-            activity_menu(popup, &menu_app, &menu_activity, &menu_entry, window, cx)
-        })
-        .into_any_element()
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn proposal_row(
         &self,
         pending: &PendingProposal,
+        account: std::sync::Arc<store::Store>,
         sidebar: &Sidebar,
         images: &mut ReactionImages<'_>,
-        today: NaiveDate,
-        offset: app_base::format::Zone,
-        panel: Entity<ActivityPanel>,
+        list: &RowList,
     ) -> AnyElement {
         let group = SharedString::from(format!("activity-proposal-group-{}", pending.id));
         let label = proposal_conversation_label(sidebar, &pending.conversation_id);
         let proposal_id = pending.id.clone();
         let opened = pending.clone();
+        let (reader, panel) = (list.panel.clone(), list.panel.clone());
         let (marker, detail) = match &pending.kind {
             PendingKind::Reaction { glyph, .. } => {
                 images.render(glyph, pending.detail(), group.clone())
@@ -426,26 +482,36 @@ impl ActivityPanel {
                 )
             }
         };
-        row_frame(RowParts {
-            element_id: format!("activity-proposal-{}", pending.id),
+        let words = RowWords {
+            element_id: proposal_row_id(pending),
+            headline: pending.headline(label.as_deref()),
+            detail: pending.detail(),
+            lines: Vec::new(),
+            unread: !pending.seen,
+            time: format::list_time_label(pending.created_at, list.today, list.offset),
+            mark_read: Rc::new(move |cx| {
+                reader.update(cx, |this, cx| {
+                    this.say_empty = true;
+                    agent_api::mark_proposal_seen(&account, &proposal_id, cx);
+                    cx.notify();
+                });
+            }),
+            open: Rc::new(move |cx| panel.update(cx, |this, cx| this.open_proposal(&opened, cx))),
+        };
+        let picture = RowPicture {
             avatar: agent_avatar().into_any_element(),
             marker,
             group,
-            headline: pending.headline(label.as_deref()),
             headline_wraps: false,
             alarming: false,
             detail,
-            lines: Vec::new(),
-            unread: !pending.seen,
-            time: format::list_time_label(pending.created_at, today, offset),
-            mark_read: Rc::new(move |cx: &mut App| agent_api::mark_proposal_seen(&proposal_id, cx)),
-        })
-        .on_click(move |_, _, cx| panel.update(cx, |this, cx| this.open_proposal(&opened, cx)))
-        .into_any_element()
+        };
+        row_frame(words, ROW_HEIGHT, Some(picture), list).into_any_element()
     }
 
     fn open_proposal(&mut self, pending: &PendingProposal, cx: &mut Context<Self>) {
-        agent_api::mark_proposal_seen(&pending.id, cx);
+        let account = agent_api::account_store(self.app.read(cx), cx);
+        agent_api::mark_proposal_seen(&account, &pending.id, cx);
         if agent_api::open_in_home_org(
             &self.app,
             &pending.conversation_id,
@@ -462,47 +528,150 @@ impl ActivityPanel {
     }
 }
 
-struct RowParts {
+fn entry_row_id(entry: &Entry) -> String {
+    format!("{ENTRY_ROW}{}", entry.id)
+}
+
+fn proposal_row_id(pending: &PendingProposal) -> String {
+    format!("{PROPOSAL_ROW}{}", pending.id)
+}
+
+/// What every row of a frame needs.
+struct RowList {
+    panel: Entity<ActivityPanel>,
+    today: NaiveDate,
+    offset: app_base::format::Zone,
+    /// The row that the keys work on.
+    with_keys: Option<SharedString>,
+}
+
+/// What a row says and does.
+struct RowWords {
     element_id: String,
-    group: SharedString,
-    avatar: AnyElement,
-    marker: Div,
     headline: String,
-    headline_wraps: bool,
-    alarming: bool,
-    detail: Div,
+    detail: String,
     lines: Vec<String>,
     unread: bool,
     time: String,
-    mark_read: MarkRead,
+    mark_read: RowAction,
+    open: RowAction,
 }
 
-type MarkRead = Rc<dyn Fn(&mut App)>;
+/// What only a row on the screen needs.
+struct RowPicture {
+    group: SharedString,
+    avatar: AnyElement,
+    marker: Div,
+    headline_wraps: bool,
+    alarming: bool,
+    detail: Div,
+}
 
-fn row_frame(parts: RowParts) -> Stateful<Div> {
-    let RowParts {
+type RowAction = Rc<dyn Fn(&mut App)>;
+
+impl RowWords {
+    fn spoken(&self) -> String {
+        let unread = self.unread.then(|| tr("sidebar.row_unread"));
+        joined([
+            self.headline.clone(),
+            unread.unwrap_or_default(),
+            truncated(&self.detail, SPOKEN_DETAIL_LIMIT),
+            joined(self.lines.clone()),
+            self.time.clone(),
+        ])
+    }
+}
+
+fn entry_words(entry: &Entry, text: &RowText, list: &RowList) -> RowWords {
+    let (read_id, open_id) = (entry.id.clone(), entry.id.clone());
+    let (reader, panel) = (list.panel.clone(), list.panel.clone());
+    RowWords {
+        element_id: entry_row_id(entry),
+        headline: text.headline.clone(),
+        detail: detail(entry),
+        lines: text.lines.clone(),
+        unread: !entry.read,
+        time: format::list_time_label(entry.updated_at, list.today, list.offset),
+        mark_read: Rc::new(move |cx| reader.update(cx, |this, cx| this.mark_read(&read_id, cx))),
+        open: Rc::new(move |cx| panel.update(cx, |this, cx| this.open(&open_id, cx))),
+    }
+}
+
+/// The button that is drawn needs the mouse over the row. This one stands beside the row: macOS
+/// leaves out what is inside a button.
+fn spoken_mark_read(words: &RowWords) -> Option<Stateful<Div>> {
+    let mark_read = words.mark_read.clone();
+    words.unread.then(|| {
+        div()
+            .id("spoken-mark-read")
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .size(px(1.))
+            .button_named(joined([tr("activity.mark_read"), words.headline.clone()]))
+            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| mark_read(cx))
+    })
+}
+
+/// Without a picture the row is only there for a screen reader, which goes on past the rows on the
+/// screen without scrolling.
+fn row_frame(
+    words: RowWords,
+    height: f32,
+    picture: Option<RowPicture>,
+    list: &RowList,
+) -> Stateful<Div> {
+    let spoken_mark_read = spoken_mark_read(&words);
+    let open = words.open.clone();
+    let row = SharedString::from(words.element_id.clone());
+    let has_keys = list.with_keys.as_ref() == Some(&row);
+    let panel = list.panel.clone();
+    let button = h_flex()
+        .id(ElementId::Name(words.element_id.clone().into()))
+        .button_named(words.spoken())
+        .on_press(move |_, _, cx| open(cx))
+        .when(has_keys, |button| button.aria_active_descendant())
+        .h(px(height))
+        .flex_none();
+    v_flex()
+        .id(ElementId::Name(
+            format!("{}-frame", words.element_id).into(),
+        ))
+        .relative()
+        .flex_none()
+        .mx(px(6.))
+        .capture_any_mouse_down(move |_, _, cx| {
+            panel.update(cx, |panel, _| panel.cursor.go_to(row.clone()))
+        })
+        .child(match picture {
+            Some(picture) => draw_row(button, words, picture),
+            None => button,
+        })
+        .children(spoken_mark_read)
+}
+
+fn draw_row(button: Stateful<Div>, words: RowWords, picture: RowPicture) -> Stateful<Div> {
+    let RowWords {
         element_id,
-        group,
-        avatar,
-        marker,
         headline,
-        headline_wraps,
-        alarming,
-        detail,
         lines,
         unread,
         time,
         mark_read,
-    } = parts;
-    let height = row_height(headline_wraps, lines.len());
+        ..
+    } = words;
+    let RowPicture {
+        group,
+        avatar,
+        marker,
+        headline_wraps,
+        alarming,
+        detail,
+    } = picture;
     let selector = element_id.clone();
-    h_flex()
-        .id(ElementId::Name(element_id.clone().into()))
+    button
         .debug_selector(move || selector)
         .group(group.clone())
-        .h(px(height))
-        .flex_none()
-        .mx(px(6.))
         .px(px(10.))
         .py(px(8.))
         .gap(px(12.))
@@ -600,7 +769,7 @@ fn admits_proposal(filter: Filter, pending: &PendingProposal) -> bool {
     }
 }
 
-fn status_slot(element_id: String, unread: bool, group: SharedString, mark_read: MarkRead) -> Div {
+fn status_slot(element_id: String, unread: bool, group: SharedString, mark_read: RowAction) -> Div {
     let slot = div()
         .h(px(MARK_READ_SIZE))
         .flex()
@@ -734,27 +903,34 @@ impl<'a> ReactionImages<'a> {
 }
 
 fn kind_marker(entry: &Entry, row_group: SharedString) -> Div {
-    let marker = marker_frame(row_group);
-    let muted_icon = |name: IconName| icon(name, 10., theme::text_muted());
+    marker_frame(row_group).child(kind_glyph(entry, 10.))
+}
+
+/// The sign for what an entry is about.
+pub(super) fn kind_glyph(entry: &Entry, size: f32) -> AnyElement {
+    let muted_icon = |name: IconName| icon(name, size, theme::text_muted()).into_any_element();
+    let red_icon = |name: IconName| icon(name, size, theme::red()).into_any_element();
     match entry.kind {
-        Kind::Mention => marker
+        Kind::Mention => div()
+            .text_size(px(size))
             .text_color(theme::accent_text())
             .font_weight(FontWeight::BOLD)
-            .child("@"),
-        Kind::Reaction => marker.child(muted_icon(IconName::Heart)),
-        Kind::MissedCall => marker.child(icon(IconName::PhoneOff, 10., theme::red())),
-        Kind::Reply => marker.child(muted_icon(IconName::Reply)),
-        Kind::Call => marker.child(muted_icon(IconName::Phone)),
-        Kind::Posted => marker.child(muted_icon(IconName::MessageSquare)),
-        Kind::Team => marker.child(muted_icon(IconName::Users)),
-        Kind::App => marker.child(muted_icon(IconName::AppWindow)),
-        Kind::Other => marker.child(match entry.activity_type.as_str() {
-            "priority" => icon(POLICY_ICON, 10., theme::red()),
+            .child("@")
+            .into_any_element(),
+        Kind::Reaction => muted_icon(IconName::Heart),
+        Kind::MissedCall => red_icon(IconName::PhoneOff),
+        Kind::Reply => muted_icon(IconName::Reply),
+        Kind::Call => muted_icon(IconName::Phone),
+        Kind::Posted => muted_icon(IconName::MessageSquare),
+        Kind::Team => muted_icon(IconName::Users),
+        Kind::App => muted_icon(IconName::AppWindow),
+        Kind::Other => match entry.activity_type.as_str() {
+            "priority" => red_icon(POLICY_ICON),
             "dueReminder" | "dueReminderInChat" => muted_icon(IconName::AlarmClock),
             "threadActivity" => muted_icon(IconName::MessageSquare),
             "joinInvite" => muted_icon(IconName::Users),
             _ => muted_icon(IconName::Bell),
-        }),
+        },
     }
 }
 
@@ -800,8 +976,11 @@ impl<'a> SidebarIndex<'a> {
     }
 }
 
-#[cfg(test)]
-fn headline(entry: &Entry, sidebar: &Sidebar, resolved_names: &HashMap<String, String>) -> String {
+pub(super) fn headline(
+    entry: &Entry,
+    sidebar: &Sidebar,
+    resolved_names: &HashMap<String, String>,
+) -> String {
     headline_with_index(entry, &SidebarIndex::new(sidebar), resolved_names)
 }
 
@@ -961,8 +1140,9 @@ fn detail(entry: &Entry) -> String {
     }
 }
 
-fn group_header(label: impl Into<SharedString>) -> Div {
-    div()
+fn group_header(label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+    read_heading(SharedString::from(format!("activity-group-{label}")), label)
         .h(px(HEADER_HEIGHT - 4.))
         .mt(px(4.))
         .px(px(16.))
@@ -972,7 +1152,6 @@ fn group_header(label: impl Into<SharedString>) -> Div {
         .text_size(theme::text_caption())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_muted())
-        .child(label.into())
 }
 
 struct RowText {
@@ -1129,6 +1308,30 @@ impl Slot<'_> {
     }
 }
 
+/// Where the rows lie in the list, by the ids of their elements.
+fn row_spots(slots: &[Slot<'_>]) -> Vec<(SharedString, RowSpot)> {
+    let mut spots = Vec::new();
+    let mut top = 0.;
+    for slot in slots {
+        match slot {
+            Slot::Proposals(proposals) => {
+                let tops = (0..).map(|index| top + HEADER_HEIGHT + index as f32 * ROW_HEIGHT);
+                spots.extend(proposals.iter().zip(tops).map(|(pending, top)| {
+                    let height = ROW_HEIGHT;
+                    (proposal_row_id(pending).into(), RowSpot { top, height })
+                }));
+            }
+            Slot::Row(entry, text) => {
+                let height = text.height();
+                spots.push((entry_row_id(entry).into(), RowSpot { top, height }));
+            }
+            Slot::Header(_) | Slot::Empty => {}
+        }
+        top += slot.height();
+    }
+    spots
+}
+
 #[derive(Debug, PartialEq)]
 struct VisibleSlots {
     range: Range<usize>,
@@ -1165,11 +1368,23 @@ fn visible_slots(heights: &[f32], from: f32, to: f32) -> VisibleSlots {
     }
 }
 
+/// `said` only after a press: a message read in the open chat also empties the list again.
+fn empty_text(filter: Filter, said: bool) -> Stateful<Div> {
+    read_text("activity-empty", filter.empty_label())
+        .when(said, |text| text.aria_live_polite())
+        .h(px(EMPTY_HEIGHT))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .text_size(theme::text_label())
+        .text_color(theme::text_muted())
+}
+
 impl Render for ActivityPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now: DateTime<Local> = Local::now();
         let (today, offset) = (now.date_naive(), app_base::format::Zone::Local);
-        let panel = cx.entity();
         let app = self.app.clone();
         let activity = self.activity.clone();
         let state = app.read(cx);
@@ -1184,7 +1399,8 @@ impl Render for ActivityPanel {
             .shown(f32::from(window.viewport_size().width));
         let text_width = list_width - ROW_CHROME_WIDTH;
         let mut slots: Vec<Slot> = Vec::new();
-        let proposals: Vec<PendingProposal> = agent_api::pending_proposals(cx)
+        let account = agent_api::account_store(state, cx);
+        let proposals: Vec<PendingProposal> = agent_api::pending_proposals(&account, cx)
             .into_iter()
             .filter(|pending| admits_proposal(self.filter, pending))
             .collect();
@@ -1204,19 +1420,22 @@ impl Render for ActivityPanel {
             slots.push(Slot::Empty);
         }
         let heights: Vec<f32> = slots.iter().map(Slot::height).collect();
-        let top = -f32::from(scroll_offset(&self.scroll).y);
-        let measured = f32::from(self.scroll.bounds().size.height);
-        let height = if measured > 1. {
-            measured
-        } else {
-            f32::from(window.viewport_size().height).max(FALLBACK_VIEWPORT)
-        };
+        self.spots = row_spots(&slots);
+        self.cursor.follow(&self.spots, &self.scroll, window);
+        let list_height = heights.iter().sum::<f32>() + LIST_PADDING;
+        let shown = part_in_view(&self.scroll, list_height, window);
         let visible = visible_slots(
             &heights,
-            top - VIEWPORT_MARGIN,
-            top + height + VIEWPORT_MARGIN,
+            shown.start - VIEWPORT_MARGIN,
+            shown.end + VIEWPORT_MARGIN,
         );
-        let unresolved: Vec<String> = slots[visible.range.clone()]
+        let spoken = window.is_a11y_active();
+        let named = if spoken {
+            0..slots.len()
+        } else {
+            visible.range.clone()
+        };
+        let unresolved: Vec<String> = slots[named]
             .iter()
             .filter_map(|slot| match slot {
                 Slot::Row(entry, _) => Some(entry.unresolved_user_ids()),
@@ -1226,24 +1445,39 @@ impl Render for ActivityPanel {
             .filter(|user_id| !self.looked_up.contains(*user_id))
             .cloned()
             .collect();
-        let mut resolved_changed = false;
         if !unresolved.is_empty() {
             self.looked_up.extend(unresolved.iter().cloned());
             let newly_resolved = resolve_names(state, &unresolved);
             if !newly_resolved.is_empty() {
                 self.resolved_names.extend(newly_resolved);
-                resolved_changed = true;
+                for slot in &mut slots {
+                    if let Slot::Row(entry, text) = slot {
+                        text.headline =
+                            headline_with_index(entry, &sidebar_index, &self.resolved_names);
+                    }
+                }
             }
         }
+        let list = RowList {
+            panel: cx.entity(),
+            today,
+            offset,
+            with_keys: self.cursor.row_with_the_keys(window).cloned(),
+        };
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut images = ReactionImages {
             directory: &state.directory,
             missing: HashMap::new(),
         };
-        if visible.before > 0. {
+        if visible.before > 0. && !spoken {
             rows.push(div().h(px(visible.before)).flex_none().into_any_element());
         }
-        for slot in slots.drain(visible.range) {
+        let mut say_empty = false;
+        for (index, slot) in slots.into_iter().enumerate() {
+            let drawn = visible.range.contains(&index);
+            if !drawn && !spoken {
+                continue;
+            }
             rows.push(match slot {
                 Slot::Proposals(proposals) => v_flex()
                     .debug_selector(|| ACTIVITY_PROPOSALS_TAG.into())
@@ -1251,53 +1485,52 @@ impl Render for ActivityPanel {
                     .children(proposals.iter().map(|pending| {
                         self.proposal_row(
                             pending,
+                            account.clone(),
                             &state.sidebar,
                             &mut images,
-                            today,
-                            offset,
-                            panel.clone(),
+                            &list,
                         )
                     }))
                     .into_any_element(),
                 Slot::Header(label) => group_header(label).into_any_element(),
-                Slot::Row(entry, text) => self.row(
-                    entry,
-                    text,
-                    &sidebar_index,
-                    resolved_changed,
-                    &mut images,
-                    today,
-                    offset,
-                    panel.clone(),
-                ),
-                Slot::Empty => div()
-                    .h(px(EMPTY_HEIGHT))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .text_size(theme::text_label())
-                    .text_color(theme::text_muted())
-                    .child(self.filter.empty_label())
-                    .into_any_element(),
+                Slot::Row(entry, text) => {
+                    let picture = drawn.then(|| self.picture(entry, &text, &mut images));
+                    self.row(entry, &text, picture, &list)
+                }
+                Slot::Empty => {
+                    say_empty = self.say_empty;
+                    empty_text(self.filter, say_empty).into_any_element()
+                }
             });
         }
+        self.say_empty = say_empty;
         self.waiting_images = images.missing.keys().cloned().collect();
         if !images.missing.is_empty() {
             let requests = images.missing.into_values().collect();
             cx.defer(move |cx| app.update(cx, |state, cx| state.request_images(requests, cx)));
         }
-        if visible.after > 0. {
+        if visible.after > 0. && !spoken {
             rows.push(div().h(px(visible.after)).flex_none().into_any_element());
         }
+        let rows = self
+            .cursor
+            .hold(
+                v_flex().w_full().flex_none().children(rows),
+                ("activity-rows", tr("rail.activity")),
+                &self.spots,
+                &self.scroll,
+                window,
+                cx,
+            )
+            .on_key_down(cx.listener(Self::on_key));
         let list = v_flex()
             .id("activity-list")
             .flex_1()
             .min_h_0()
-            .pb(px(12.))
+            .pb(px(LIST_PADDING))
             .overflow_y_scrollbar()
             .track_scroll(&self.scroll)
-            .children(rows);
+            .child(rows);
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1709,6 +1942,55 @@ mod tests {
             activity.update(cx, |activity, cx| activity.mark_read(&first_unread, cx))
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui_kit::test]
+    fn an_empty_list_is_said_only_after_a_press(cx: &mut TestAppContext) {
+        let app = demo_app(cx);
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            let activity = cx.new(|cx| ActivityCenter::new(app.clone(), window, cx));
+            let mut panel = ActivityPanel::new(app.clone(), activity, cx);
+            panel.filter = Filter::Unread;
+            panel.say_empty = true;
+            panel
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|_, cx| panel.read(cx).say_empty));
+        let activity = cx.update(|_, cx| panel.read(cx).activity.clone());
+        let unread: Vec<String> = cx.update(|_, cx| {
+            let unread = activity.read(cx).feed().unread_entries();
+            unread.map(|entry| entry.id.clone()).collect()
+        });
+        let (last, others) = unread.split_last().unwrap();
+        cx.update(|_, cx| {
+            activity.update(cx, |activity, cx| activity.mark_read_on_screen(others, cx))
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|_, cx| panel.update(cx, |panel, cx| panel.mark_read(last, cx)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|_, cx| panel.read(cx).say_empty));
+    }
+
+    #[gpui_kit::test]
+    fn a_missing_name_is_looked_up_again_when_people_change(cx: &mut TestAppContext) {
+        let app = demo_app(cx);
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            let activity = cx.new(|cx| ActivityCenter::new(app.clone(), window, cx));
+            let mut panel = ActivityPanel::new(app.clone(), activity, cx);
+            panel.looked_up = ["ada", "bob"].map(str::to_owned).into();
+            panel.resolved_names = [("ada".to_owned(), "Ada".to_owned())].into();
+            panel
+        });
+        for (event, asks_again) in [
+            (AppEvent::Activity, false),
+            (AppEvent::Selection, false),
+            (AppEvent::Sidebar, true),
+        ] {
+            app.update(cx, |_, cx| cx.emit(event));
+            let looked_up = cx.update(|_, cx| panel.read(cx).looked_up.clone());
+            assert!(looked_up.contains("ada"));
+            assert_eq!(!looked_up.contains("bob"), asks_again);
+        }
     }
 
     #[test]

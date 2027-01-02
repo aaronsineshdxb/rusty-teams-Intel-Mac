@@ -65,6 +65,11 @@ impl ConversationRef {
     }
 }
 
+/// A channel, not a chat: Teams ids a channel `@thread.tacv2` (older ones `@thread.skype`).
+fn is_channel_id(id: &str) -> bool {
+    id.ends_with("@thread.tacv2") || id.ends_with("@thread.skype")
+}
+
 pub(crate) fn encode(value: &str) -> String {
     utf8_percent_encode(value, ENCODE_COMPONENT).to_string()
 }
@@ -168,6 +173,45 @@ impl<T: MessageTransport> Messages<T> {
         html: &str,
         changes: &EditChanges<'_>,
     ) -> Result<()> {
+        let edited = self.edited(conversation, message_id, html, changes).await?;
+        self.write_edited(conversation, message_id, &edited).await
+    }
+
+    pub async fn write_edited(
+        &self,
+        conversation: &ConversationRef,
+        message_id: &str,
+        edited: &EditedMessage,
+    ) -> Result<()> {
+        let url = self.message_url(conversation, message_id);
+        self.put_again(&url, &edited.body).await
+    }
+
+    /// The message as an edit that changes nothing.
+    pub async fn unchanged(
+        &self,
+        conversation: &ConversationRef,
+        message_id: &str,
+    ) -> Result<EditedMessage> {
+        let url = self.message_url(conversation, message_id);
+        let current = self.current(&url).await?;
+        let html = current["content"].as_str().unwrap_or_default();
+        let body = edit_body(
+            message_id,
+            html,
+            kept_properties(&current["properties"], html),
+        );
+        Ok(EditedMessage { current, body })
+    }
+
+    /// The message as it is and as it becomes, with nothing written yet.
+    pub async fn edited(
+        &self,
+        conversation: &ConversationRef,
+        message_id: &str,
+        html: &str,
+        changes: &EditChanges<'_>,
+    ) -> Result<EditedMessage> {
         let url = self.message_url(conversation, message_id);
         let current = self.current(&url).await?;
         let html = &with_forwards(html, &current);
@@ -187,17 +231,23 @@ impl<T: MessageTransport> Messages<T> {
                 body["properties"][name] = json!(value);
             }
         }
-        if !changes.new_files.is_empty() {
+        if !(changes.new_files.is_empty() && changes.removed_files.is_empty()) {
             let files = &mut body["properties"]["files"];
             let mut listed: Vec<Value> = match &*files {
                 Value::String(text) => serde_json::from_str(text).unwrap_or_default(),
                 Value::Array(listed) => listed.clone(),
                 _ => Vec::new(),
             };
+            listed.retain(|file| {
+                !["itemid", "id"]
+                    .iter()
+                    .filter_map(|name| file[*name].as_str())
+                    .any(|id| changes.removed_files.iter().any(|gone| gone == id))
+            });
             listed.extend_from_slice(changes.new_files);
             *files = json!(Value::Array(listed).to_string());
         }
-        self.put_again(&url, &body).await
+        Ok(EditedMessage { current, body })
     }
 
     /// `cards` is the JSON text of the cards array; Teams web reads each card's `content` as an object.
@@ -335,7 +385,17 @@ impl<T: MessageTransport> Messages<T> {
             self.base_url,
             encode(&conversation.conversation_id())
         );
-        let body = message_body(client_message_id, html, display_name, properties, None);
+        let mut body = message_body(client_message_id, html, display_name, properties, None);
+        // Teams web names the root of a thread in the body as well as in the address. That was
+        // captured in channels only; a reply in a chat thread is sent as it was before.
+        if let ConversationRef::ChannelReply {
+            channel_id,
+            root_id,
+        } = conversation
+            && is_channel_id(channel_id)
+        {
+            body["replyChainId"] = json!(root_id);
+        }
         let answer = self
             .transport
             .send(Request::with_body(Method::Post, &url, body))
@@ -415,6 +475,19 @@ impl<T: MessageTransport> Messages<T> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct EditedMessage {
+    pub(crate) current: Value,
+    pub(crate) body: Value,
+}
+
+impl EditedMessage {
+    /// Set for a post that is in several channels.
+    pub fn cross_post_id(&self) -> Option<String> {
+        crate::json_id::id_text(&self.current["properties"]["crossPostId"])
+    }
+}
+
 /// What an edit writes besides the text. `None` leaves it as it is.
 #[derive(Debug, Default)]
 pub struct EditChanges<'a> {
@@ -426,6 +499,8 @@ pub struct EditChanges<'a> {
     pub importance: Option<&'a str>,
     /// Join the files the message has.
     pub new_files: &'a [Value],
+    /// The ids of files that leave the message. They stay where they are stored.
+    pub removed_files: &'a [String],
 }
 
 pub(crate) fn edit_body(message_id: &str, html: &str, mut properties: Map<String, Value>) -> Value {
@@ -442,7 +517,7 @@ pub(crate) fn edit_body(message_id: &str, html: &str, mut properties: Map<String
 
 /// What a client writes into a message. The service makes the others itself, such as the
 /// reactions and the language.
-const KEPT_ON_EDIT: [&str; 11] = [
+const KEPT_ON_EDIT: [&str; 12] = [
     "importance",
     "subject",
     "title",
@@ -454,6 +529,7 @@ const KEPT_ON_EDIT: [&str; 11] = [
     "isSharedInMain",
     "additionalMessageContext",
     "forwardTemplateId",
+    "replyPermission",
 ];
 /// Where a forwarded message comes from. Several have a number behind the name.
 const FORWARD_CONTEXT: &str = "originalMessageContext";
@@ -559,7 +635,7 @@ fn forward_quotes(content: &str) -> Vec<&str> {
 }
 
 /// The previews of the links that are still in the text.
-fn links_in(links: &Value, html: &str) -> Value {
+pub fn links_in(links: &Value, html: &str) -> Value {
     let listed: Option<Vec<Value>> = match links {
         Value::String(text) => serde_json::from_str(text).ok(),
         list => serde_json::from_value(list.clone()).ok(),
@@ -567,14 +643,26 @@ fn links_in(links: &Value, html: &str) -> Value {
     let Some(mut listed) = listed else {
         return links.clone();
     };
+    let text = crate::graph_events::unescape(html);
     listed.retain(|link| {
         let url = link["url"].as_str().or(link["itemid"].as_str());
-        url.is_none_or(|url| html.contains(url) || html.contains(&url.replace('&', "&amp;")))
+        url.is_none_or(|url| html.contains(url) || text.contains(url))
     });
     match links {
         Value::String(_) => json!(Value::Array(listed).to_string()),
         _ => Value::Array(listed),
     }
+}
+
+/// The media objects of the video clips in `html`, as Teams web lists them.
+pub(crate) fn clip_references(html: &str) -> Vec<&str> {
+    html.split("<video ")
+        .skip(1)
+        .filter_map(|clip| {
+            let (object, _) = clip.split_once("/views/video\"")?;
+            Some(object.rsplit_once("/objects/")?.1)
+        })
+        .collect()
 }
 
 pub(crate) fn message_body(
@@ -590,7 +678,7 @@ pub(crate) fn message_body(
         "messagetype": "RichText/Html",
         "contenttype": "text",
         "imdisplayname": display_name,
-        "amsreferences": [],
+        "amsreferences": clip_references(html),
         "properties": properties,
     });
     if let Some(id) = message_id {

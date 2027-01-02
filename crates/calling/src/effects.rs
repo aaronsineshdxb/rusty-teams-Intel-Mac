@@ -7,6 +7,7 @@ use libwebrtc::video_frame::{I420Buffer, VideoBuffer as _};
 use crate::blur::{BackgroundMode, BlurSettings, BlurStage, MaskSource};
 use crate::framing::{CropPlanner, Subject, crop_and_scale, find_subject, is_full_frame};
 use crate::gpu_compositor::GpuCompositorController;
+use crate::green_screen::{ScreenColor, ScreenKey};
 use crate::latest::Latest;
 use crate::luma_effects::{
     apply_table, gamma_table, mean_luma, smooth_gamma, soften_luma, target_gamma,
@@ -14,8 +15,8 @@ use crate::luma_effects::{
 use crate::mask::Mask;
 use crate::matte::{Matte, Planes, refine, tighten_edges};
 use crate::motion::{GRID_WIDTH, LumaGrid, propagate};
+use crate::presenter_mode::{Cutout, PresenterMode};
 use crate::send_control::fit_max_fs;
-use crate::standout::Cutout;
 
 pub const SOFT_FOCUS_DEFAULT: u8 = 50;
 const AVERAGE_WEIGHT: f64 = 0.1;
@@ -30,6 +31,9 @@ pub struct CameraEffects {
     pub adjust_brightness: bool,
     pub soft_focus: bool,
     pub soft_focus_strength: u8,
+    pub green_screen: bool,
+    /// Kept while `green_screen` is off.
+    pub screen_color: Option<ScreenColor>,
 }
 
 impl Default for CameraEffects {
@@ -40,6 +44,8 @@ impl Default for CameraEffects {
             adjust_brightness: false,
             soft_focus: false,
             soft_focus_strength: SOFT_FOCUS_DEFAULT,
+            green_screen: false,
+            screen_color: None,
         }
     }
 }
@@ -55,12 +61,16 @@ impl CameraEffects {
 
     pub fn to_meta(&self) -> String {
         format!(
-            "mirror={},framing={},brightness={},soft_focus={},strength={}",
+            "mirror={},framing={},brightness={},soft_focus={},strength={},green_screen={},screen={}",
             u8::from(self.mirror),
             u8::from(self.auto_framing),
             u8::from(self.adjust_brightness),
             u8::from(self.soft_focus),
-            self.soft_focus_strength
+            self.soft_focus_strength,
+            u8::from(self.green_screen),
+            self.screen_color
+                .map(ScreenColor::to_hex)
+                .unwrap_or_default()
         )
     }
 
@@ -72,6 +82,8 @@ impl CameraEffects {
                 "framing" => effects.auto_framing = setting == "1",
                 "brightness" => effects.adjust_brightness = setting == "1",
                 "soft_focus" => effects.soft_focus = setting == "1",
+                "green_screen" => effects.green_screen = setting == "1",
+                "screen" => effects.screen_color = ScreenColor::from_hex(setting),
                 "strength" => {
                     effects.soft_focus_strength = setting
                         .parse()
@@ -109,6 +121,9 @@ pub struct EffectsStage {
     /// Frames in a row the camera left without its mask.
     missing: u32,
     camera_masks: bool,
+    screen_key: ScreenKey,
+    /// The mask of this frame comes from the green screen.
+    keyed: bool,
     shown: Mask,
     outgoing_shown: Option<(Mask, f32)>,
     unavailable: bool,
@@ -164,6 +179,8 @@ impl EffectsStage {
             masks: None,
             missing: 0,
             camera_masks: false,
+            screen_key: ScreenKey::default(),
+            keyed: false,
             shown: Mask::default(),
             outgoing_shown: None,
             unavailable: false,
@@ -182,7 +199,17 @@ impl EffectsStage {
         self.apply(buffer, CameraMask::None)
     }
 
-    pub fn apply(&mut self, mut buffer: I420Buffer, camera_mask: CameraMask) -> I420Buffer {
+    pub fn apply(&mut self, buffer: I420Buffer, camera_mask: CameraMask) -> I420Buffer {
+        let mut buffer = self.apply_effects(buffer, camera_mask);
+        // The room shows in this mode, so the picture is the one with blur and background.
+        if self.settings.presenter_mode() == PresenterMode::SideBySide {
+            self.settings
+                .set_cutout(Cutout::whole(&mut buffer).map(Arc::new));
+        }
+        buffer
+    }
+
+    fn apply_effects(&mut self, mut buffer: I420Buffer, camera_mask: CameraMask) -> I420Buffer {
         let effects = self.settings.effects();
         let background = self.settings.background();
         let background_activation = self.settings.background_activation();
@@ -194,15 +221,17 @@ impl EffectsStage {
             self.last_background_activation = background_activation;
         }
         let blur = background != BackgroundMode::Off;
-        let standout = self.settings.standout();
+        let presenter_mode = self.settings.presenter_mode();
+        let cuts_out = presenter_mode.cuts_out();
         let pending = background == BackgroundMode::Pending;
         // Only the screen-share cutout can use camera pixels under the cover.
-        let needs_mask = standout || (!pending && (blur || effects.needs_mask()));
+        let needs_mask = cuts_out || (!pending && (blur || effects.needs_mask()));
         if !needs_mask {
             if let Some(masks) = &mut self.masks {
                 masks.pause();
             }
             self.missing = 0;
+            self.keyed = false;
             self.shown = Mask::default();
             self.outgoing_shown = None;
             self.subject = None;
@@ -210,17 +239,18 @@ impl EffectsStage {
         if background != BackgroundMode::Enabled {
             self.settings.set_composed_on_gpu(false);
         }
-        if pending && !standout {
+        if pending && !cuts_out {
             self.previous_frame = None;
             self.blur.background_only(&mut buffer);
             return buffer;
         }
-        if !blur && !standout && !effects.alters_frame() {
+        if !blur && !cuts_out && !effects.alters_frame() {
             self.previous_frame = None;
             return buffer;
         }
         let started = Instant::now();
-        if background == BackgroundMode::Enabled && !standout {
+        // The shared content shows the picture larger than the camera's own tile.
+        if background == BackgroundMode::Enabled && presenter_mode == PresenterMode::ContentOnly {
             buffer = fit_send_size(buffer, self.settings.send_max_fs());
         }
         let elapsed = self
@@ -235,15 +265,21 @@ impl EffectsStage {
         let mask_started = Instant::now();
         let track_subject = effects.auto_framing && !pending;
         let fresh = needs_mask
-            .then(|| self.person_mask(&buffer, camera_mask, track_subject))
+            .then(|| {
+                self.keyed = self.key_screen(&buffer, track_subject);
+                match self.keyed {
+                    true => Some(true),
+                    false => self.person_mask(&buffer, camera_mask, track_subject),
+                }
+            })
             .flatten();
         if let Some(fresh) = fresh {
             mask_time = mask_started.elapsed();
             if effects.soft_focus {
                 self.soften(&mut buffer, width, height, effects.soft_focus_strength);
             }
-            if standout && fresh {
-                self.publish_cutout(&mut buffer);
+            if cuts_out && fresh {
+                self.publish_cutout(&mut buffer, presenter_mode);
             }
         }
         if blur {
@@ -280,6 +316,28 @@ impl EffectsStage {
     }
 
     /// Brings `shown` up to date and answers whether it is new; `None` without any mask to use.
+    /// Whether a green screen gave the mask of this frame.
+    fn key_screen(&mut self, buffer: &I420Buffer, track_subject: bool) -> bool {
+        let mask =
+            (self.settings.screen_color()).and_then(|color| self.screen_key.mask(buffer, color));
+        let Some(mask) = mask else {
+            if self.keyed {
+                self.screen_key.forget();
+                self.shown = Mask::default();
+            }
+            return false;
+        };
+        if let Some(masks) = &mut self.masks {
+            masks.pause();
+        }
+        self.shown = mask;
+        self.outgoing_shown = None;
+        if track_subject {
+            self.subject = find_subject(&self.shown.values, self.shown.width, self.shown.height);
+        }
+        true
+    }
+
     fn person_mask(
         &mut self,
         buffer: &I420Buffer,
@@ -361,9 +419,9 @@ impl EffectsStage {
         fresh
     }
 
-    fn publish_cutout(&self, buffer: &mut I420Buffer) {
+    fn publish_cutout(&self, buffer: &mut I420Buffer, mode: PresenterMode) {
         self.settings
-            .set_cutout(Cutout::from_camera(buffer, &self.shown).map(Arc::new));
+            .set_cutout(Cutout::from_camera(buffer, &self.shown, mode).map(Arc::new));
     }
 
     fn soften(&self, buffer: &mut I420Buffer, width: usize, height: usize, strength: u8) {
@@ -420,8 +478,8 @@ impl EffectsStage {
     /// `false` leaves `buffer` untouched for the CPU path.
     fn compose_on_gpu(&mut self, buffer: &mut I420Buffer) -> bool {
         let (width, height) = (buffer.width() as usize, buffer.height() as usize);
-        let picture = self.blur.picture_planes(width, height);
-        let composed = self.gpu.compose(buffer, &self.shown, picture);
+        let backdrop = self.blur.backdrop(width, height);
+        let composed = self.gpu.compose(buffer, &self.shown, backdrop);
         for event in self.gpu.drain_events() {
             let line = event.stderr_line();
             if event.is_warning() {
@@ -459,7 +517,10 @@ impl EffectsStage {
         };
         self.processed += 1;
         self.settings.set_average_ms(self.average_ms);
-        if self.camera_masks {
+        if self.keyed {
+            self.settings.set_model("green screen");
+            self.settings.set_inference(Duration::ZERO);
+        } else if self.camera_masks {
             self.settings.set_model("windows studio effects");
             self.settings.set_inference(Duration::ZERO);
         } else if let Some(masks) = &self.masks {
@@ -602,6 +663,7 @@ fn copy_frame(buffer: &I420Buffer) -> I420Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presenter_mode::PresenterOverlay;
 
     fn camera_frame() -> I420Buffer {
         let mut frame = I420Buffer::new(64, 36);
@@ -649,7 +711,8 @@ mod tests {
         let settings = Arc::new(BlurSettings::default());
         let picture = crate::background::BackgroundPicture::from_rgb(vec![255; 12], 2, 2).unwrap();
         settings.set_background(true, Some(Arc::new(picture)));
-        settings.set_standout(true);
+        settings.set_sent_camera(Some(Arc::default()));
+        settings.set_presenter_mode(PresenterMode::Standout);
         let model = TestSegmenter::default();
         *model.0.lock().unwrap() = Some(Mask::filled(16, 9, 1.).into_matte());
         let mut stage = EffectsStage::new(settings.clone());
@@ -712,15 +775,41 @@ mod tests {
         let model = TestSegmenter::default();
         *model.0.lock().unwrap() = Some(Mask::filled(16, 9, 1.));
         stage.masks = Some(MaskSource::with_inference(model.clone()));
-        settings.set_standout(true);
+        settings.set_sent_camera(Some(Arc::default()));
+        settings.set_presenter_mode(PresenterMode::Standout);
         assert_black(frame_until(&mut stage, |_| settings.cutout().is_some()));
-        settings.set_standout(false);
+        settings.set_presenter_mode(PresenterMode::ContentOnly);
         assert_black(stage.apply_i420(camera_frame()));
         // The old cutout can't uncover the room while the first post-pause
         // result is still in flight.
         let _block_inference = model.0.lock().unwrap();
         settings.set_enabled(true);
         assert_black(stage.apply_i420(camera_frame()));
+    }
+
+    #[test]
+    fn side_by_side_never_shows_the_room_behind_a_background() {
+        let settings = Arc::new(BlurSettings::default());
+        settings.set_sent_camera(Some(Arc::default()));
+        settings.set_presenter_mode(PresenterMode::SideBySide);
+        let mut stage = EffectsStage::new(settings.clone());
+        stage.gpu.disable();
+        let shared = |settings: &Arc<BlurSettings>| {
+            let mut overlay = PresenterOverlay::new(settings.clone());
+            let frame = overlay.apply(I420Buffer::new_black(640, 360));
+            let stride = frame.strides().0 as usize;
+            frame.data().0[180 * stride + 512]
+        };
+        stage.apply_i420(camera_frame());
+        assert_eq!(shared(&settings), 77, "the camera as it is");
+
+        let picture = crate::background::BackgroundPicture::from_rgb(vec![255; 12], 2, 2).unwrap();
+        settings.set_background(true, Some(Arc::new(picture)));
+        stage.apply(camera_frame(), CameraMask::Missing);
+        assert!(shared(&settings) > 220, "covered until the person is found");
+        let nobody = Mask::filled(16, 9, 0.).into_tight();
+        stage.apply(camera_frame(), CameraMask::Ready(nobody));
+        assert!(shared(&settings) > 220, "covered where nobody is");
     }
 
     #[test]
@@ -767,6 +856,45 @@ mod tests {
             stage.apply(camera_frame(), CameraMask::Missing);
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_green_screen_needs_no_model_and_only_counts_with_a_picture() {
+        let green = ScreenColor([60, 150, 70]);
+        let screen = |columns: usize| {
+            let mut buffer = I420Buffer::new(64, 36);
+            let (luma, blue, red) = buffer.data_mut();
+            luma.fill(77);
+            for (plane, value) in [(blue, 95), (red, 96)] {
+                for row in plane.chunks_mut(32) {
+                    row.fill(128);
+                    row[..columns].fill(value);
+                }
+            }
+            buffer
+        };
+        let settings = Arc::new(BlurSettings::default());
+        settings.set_effects(CameraEffects {
+            green_screen: true,
+            screen_color: Some(green),
+            ..CameraEffects::default()
+        });
+        settings.set_enabled(true);
+        let mut stage = EffectsStage::new(settings.clone());
+        stage.gpu.disable();
+        stage.masks = Some(MaskSource::with_inference(TestSegmenter::default()));
+        assert_black(stage.apply(screen(16), CameraMask::None));
+
+        let picture = crate::background::BackgroundPicture::from_rgb(vec![255; 12], 2, 2).unwrap();
+        settings.set_picture(Some(Arc::new(picture)));
+        let shown = stage.apply(screen(16), CameraMask::None);
+        let luma = shown.data().0;
+        assert!(luma[4] > 220, "the picture in place of the screen");
+        assert_eq!(luma[60], 77);
+        assert_eq!(settings.model(), "green screen");
+
+        let covered = stage.apply(screen(0), CameraMask::None);
+        assert!(covered.data().0.iter().all(|&y| y > 220), "no screen here");
     }
 
     #[test]
@@ -858,6 +986,8 @@ mod tests {
             adjust_brightness: true,
             soft_focus: true,
             soft_focus_strength: 80,
+            green_screen: true,
+            screen_color: Some(ScreenColor([12, 200, 7])),
         };
         assert_eq!(CameraEffects::from_meta(&effects.to_meta()), effects);
         assert_eq!(CameraEffects::from_meta(""), CameraEffects::default());
@@ -1058,7 +1188,7 @@ mod tests {
             &mut self,
             buffer: &mut I420Buffer,
             _mask: &Mask,
-            _picture: Option<&crate::composite::PicturePlanes>,
+            _backdrop: crate::composite::Backdrop,
         ) -> Result<(), crate::gpu_compositor::GpuComposeError> {
             let mut state = self.state.lock().unwrap();
             state.compose_calls += 1;

@@ -1,9 +1,9 @@
-use gpui_kit::App;
+use gpui_kit::{App, Global};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
 const WEB_SCHEMES: [&str; 2] = ["https", "http"];
-const PLAIN_SCHEMES: [&str; 5] = ["mailto", "tel", "sip", "callto", "msteams"];
+const PLAIN_SCHEMES: [&str; 6] = ["mailto", "tel", "sip", "callto", "msteams", "web+msteams"];
 const OFFICE_SCHEMES: [&str; 8] = [
     "ms-word",
     "ms-excel",
@@ -256,7 +256,25 @@ pub fn is_openable_url(raw: &str) -> bool {
     openable_url(raw).is_some()
 }
 
+/// Opens web links in the browser of the settings. Set by the shell.
+pub struct WebLinks(pub fn(&str, &mut App));
+
+impl Global for WebLinks {}
+
 pub fn open_url(cx: &mut App, raw: &str) {
+    let web = is_web_link(raw);
+    match cx.try_global::<WebLinks>().filter(|_| web).map(|web| web.0) {
+        Some(open) => open(raw, cx),
+        None => open_with_system(cx, raw),
+    }
+}
+
+pub fn is_web_link(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|url| WEB_SCHEMES.contains(&url.scheme()))
+}
+
+/// Opens the link with the system's own program for it.
+pub fn open_with_system(cx: &mut App, raw: &str) {
     match openable_url(raw) {
         Some(url) => cx.open_url(&url),
         None => crate::diagnostics::record(format!("refused to open a link: {}", scheme_of(raw))),
@@ -270,6 +288,11 @@ pub fn open_notification_settings(cx: &mut App) {
     } else {
         "ms-settings:notifications"
     });
+}
+
+/// The page of the system settings where the user lets apps see the location.
+pub fn open_location_settings(cx: &mut App) {
+    cx.open_url("ms-settings:privacy-location");
 }
 
 /// The page of the Windows settings where the user picks this app for a kind of link.
@@ -327,6 +350,7 @@ mod tests {
             "mailto:someone@example.com",
             "tel:+491234",
             "msteams:/l/chat/0/0",
+            "web+msteams:/meet/123?p=abc",
             "onenote:https://contoso.sharepoint.com/n.one",
             "ms-word:ofe|u|https://contoso.sharepoint.com/a.docx",
             "ms-word:ofe|ofc|u|https://contoso.sharepoint.com/a.docx",
@@ -505,6 +529,7 @@ mod tests {
             "ms-word:|u|https://contoso.sharepoint.com/a.docx",
             "ms-word:ofe|u|http://203.0.113.5/a.docx",
             "mailto:\\\\203.0.113.5\\s",
+            "web+msteams:\\\\203.0.113.5\\s",
             "onenote:\\\\203.0.113.5\\s\\n.one",
             "onenote://203.0.113.5/s/n.one",
             "onenote:file:///C:/n.one",

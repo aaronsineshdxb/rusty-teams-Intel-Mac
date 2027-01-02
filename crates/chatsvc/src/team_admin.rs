@@ -15,6 +15,10 @@ const ANCHOR_HEADER: &str = "X-AnchorMailbox";
 pub enum ChannelPrivacy {
     Standard,
     Private,
+    /// With everyone on the team, or only with the people who are added to it.
+    Shared {
+        with_team: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +95,13 @@ pub enum TeamChange {
     },
     Restore,
     Delete,
+}
+
+/// What an owner does with one channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelArchiving {
+    Archive { read_only_site: bool },
+    Restore,
 }
 
 fn team_edit_body(
@@ -279,7 +290,7 @@ pub fn channel_edit_body(edit: ChannelEdit<'_>) -> Value {
     body
 }
 
-fn substrate_channel_id(substrate_group_id: &str, tenant_id: &str) -> String {
+pub(crate) fn substrate_channel_id(substrate_group_id: &str, tenant_id: &str) -> String {
     if substrate_group_id.starts_with("OID:") {
         substrate_group_id.to_owned()
     } else {
@@ -296,13 +307,18 @@ pub fn standard_channel_body(channel: &NewChannel<'_>) -> Value {
     })
 }
 
-pub fn private_channel_body(channel: &NewChannel<'_>) -> Value {
+/// A private or shared channel has a group of its own, the provisioning service makes it.
+pub fn provisioned_channel_body(channel: &NewChannel<'_>) -> Value {
+    let (channel_type, with_team) = match channel.privacy {
+        ChannelPrivacy::Shared { with_team } => ("Shared", with_team),
+        ChannelPrivacy::Standard | ChannelPrivacy::Private => ("Private", false),
+    };
     json!({
         "spaceThreadId": channel.team_thread_id,
         "displayName": channel.name,
         "description": channel.description,
-        "channelType": "Private",
-        "sharedWithParentTeam": false,
+        "channelType": channel_type,
+        "sharedWithParentTeam": with_team,
     })
 }
 
@@ -354,12 +370,13 @@ impl<T: CsaTransport> TeamAdmin<T> {
                     )))
                     .await?
             }
-            ChannelPrivacy::Private => {
+            ChannelPrivacy::Private | ChannelPrivacy::Shared { .. } => {
                 let url = format!(
                     "https://teams.cloud.microsoft/fabric/{}/templates/api/teams/{}/channels?forceSync=false",
                     self.region, channel.group_id
                 );
-                let request = Request::with_body(Method::Post, url, private_channel_body(channel));
+                let request =
+                    Request::with_body(Method::Post, url, provisioned_channel_body(channel));
                 self.provisioning
                     .send(with_anchor(request, mailbox))
                     .await?
@@ -567,6 +584,35 @@ impl<T: CsaTransport> TeamAdmin<T> {
         ensure_success(&answer)
     }
 
+    /// `group_id` names the team that owns the channel.
+    pub async fn archive_channel(
+        &self,
+        group_id: &str,
+        channel_id: &str,
+        change: ChannelArchiving,
+    ) -> Result<()> {
+        let action = match change {
+            ChannelArchiving::Archive {
+                read_only_site: true,
+            } => "archive?setSpoSiteReadOnlyForMembers=true",
+            ChannelArchiving::Archive { .. } => "archive",
+            ChannelArchiving::Restore => "unarchive",
+        };
+        let url = format!(
+            "https://teams.cloud.microsoft/fabric/{}/templates/api/teams/{}/channels/{}/{action}",
+            self.region,
+            encode(group_id),
+            encode(channel_id)
+        );
+        let request = Request::with_body(Method::Post, url, Value::Null);
+        let answer = self.provisioning.send(with_headers(request)).await?;
+        if answer.status == 400 && already_so(&answer.body) {
+            return Ok(());
+        }
+        refusal(&answer.body, "archive channel")?;
+        ensure_success(&answer)
+    }
+
     pub async fn change_team_member(
         &self,
         team_thread_id: &str,
@@ -576,6 +622,45 @@ impl<T: CsaTransport> TeamAdmin<T> {
     ) -> Result<TeamMemberOutcome> {
         self.update_membership(team_thread_id, group_id, user_id, change.update_type())
             .await
+    }
+
+    /// Updates moderators on a shared or private channel via the provisioning service.
+    pub async fn set_channel_moderators(
+        &self,
+        channel_id: &str,
+        updates: &[crate::ModeratorUpdate],
+    ) -> Result<()> {
+        let users: Vec<Value> = updates
+            .iter()
+            .map(|update| {
+                let id = update
+                    .user_id
+                    .strip_prefix("8:orgid:")
+                    .unwrap_or(&update.user_id);
+                json!({
+                    "id": id,
+                    "isModerator": update.is_moderator,
+                })
+            })
+            .collect();
+        let url = format!(
+            "https://teams.cloud.microsoft/fabric/{}/templates/api/channels/{}/members",
+            self.region,
+            encode(channel_id)
+        );
+        let request = Request::with_body(Method::Put, url, json!({ "users": users }));
+        let answer = self.provisioning.send(with_headers(request)).await?;
+        ensure_success(&answer)?;
+        if answer.body["results"].as_array().is_some_and(|results| {
+            results
+                .iter()
+                .any(|r| r["status"].as_str() == Some("Failed"))
+        }) {
+            return Err(Error::UnexpectedAnswer(
+                "channel moderator update failed".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn linked_folders(&self, channel_id: &str) -> Result<Vec<LinkedFolder>> {
@@ -701,6 +786,13 @@ impl<T: CsaTransport> TeamAdmin<T> {
         )
     }
 
+    pub(crate) fn channels_url(&self, path: &str) -> String {
+        format!(
+            "https://teams.cloud.microsoft/api/mt/{}/beta/channels/{path}",
+            self.region
+        )
+    }
+
     /// Adds them as members. The answer counts the people Teams did not take.
     pub async fn add_team_members(
         &self,
@@ -798,6 +890,12 @@ impl<T: CsaTransport> TeamAdmin<T> {
             encode(&substrate_channel_id(substrate_group_id, mailbox.tenant_id))
         )
     }
+}
+
+/// Somebody else was faster.
+fn already_so(body: &Value) -> bool {
+    let text = body.to_string();
+    text.contains("Channel already archived.") || text.contains("Channel already unarchived.")
 }
 
 /// A refusal can also come with status 200 and only the code in the body.

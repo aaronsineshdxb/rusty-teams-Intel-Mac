@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use calling::MeetingRole;
 use chrono::{DateTime, Utc};
 
 /// Teams: `FIVE_MINUTES_IN_MILISECONDS`, the notice stays for 20 seconds.
@@ -9,6 +10,11 @@ const END_SHOWN: chrono::Duration = chrono::Duration::seconds(20);
 const HAND_DELAY: Duration = Duration::from_secs(3);
 const HAND_SHOWN: Duration = Duration::from_secs(12);
 const SPOTLIGHT_SHOWN: Duration = HAND_SHOWN;
+const ROLE_SHOWN: Duration = HAND_SHOWN;
+const LOBBY_MUTE_SHOWN: Duration = HAND_SHOWN;
+const RENAME_SHOWN: Duration = HAND_SHOWN;
+/// Teams waits this long before it says that somebody has another name.
+const RENAMED_DELAY: Duration = Duration::from_secs(5);
 
 /// Says once that the planned end is five minutes away. Whoever joins later than that is not told.
 #[derive(Debug, Clone, Default)]
@@ -114,9 +120,145 @@ impl SpotlightAlert {
     }
 }
 
+/// Says that somebody gave you another role. The role on joining is not told.
+#[derive(Debug, Clone, Default)]
+pub struct RoleAlert {
+    role: Option<MeetingRole>,
+    shown_at: Option<Instant>,
+}
+
+impl RoleAlert {
+    pub fn step(&mut self, role: Option<MeetingRole>, now: Instant) {
+        if role.is_some() && role != self.role {
+            self.shown_at = self.role.map(|_| now);
+            self.role = role;
+        } else if (self.shown_at).is_some_and(|shown| now >= shown + ROLE_SHOWN) {
+            self.shown_at = None;
+        }
+    }
+
+    pub fn shown(&self) -> Option<MeetingRole> {
+        self.role.filter(|_| self.shown_at.is_some())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameNews {
+    /// People can change their name in this meeting.
+    Allowed,
+    /// Somebody did.
+    Used,
+}
+
+/// Says once per meeting that names can be changed, and once that somebody changed theirs.
+#[derive(Debug, Clone, Default)]
+pub struct RenameAlert {
+    first_seen: Option<Instant>,
+    told_use: bool,
+    shown: Option<(RenameNews, Instant)>,
+}
+
+impl RenameAlert {
+    pub fn step(&mut self, allowed: bool, used: bool, now: Instant) {
+        if (self.shown).is_some_and(|(_, shown)| now >= shown + RENAME_SHOWN) {
+            self.shown = None;
+        }
+        if !allowed {
+            return;
+        }
+        let first_seen = *self.first_seen.get_or_insert_with(|| {
+            self.shown = Some((RenameNews::Allowed, now));
+            now
+        });
+        if used && !self.told_use && now >= first_seen + RENAMED_DELAY {
+            self.told_use = true;
+            self.shown = Some((RenameNews::Used, now));
+        }
+    }
+
+    pub fn shown(&self) -> Option<RenameNews> {
+        self.shown.map(|(news, _)| news)
+    }
+
+    pub fn close(&mut self) {
+        self.shown = None;
+    }
+}
+
+/// The lobby notice, turned off for the rest of the meeting. Says so for a while, with Undo.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LobbyMute {
+    muted: bool,
+    shown_at: Option<Instant>,
+}
+
+impl LobbyMute {
+    pub fn set(&mut self, muted: bool, now: Instant) {
+        self.muted = muted;
+        self.shown_at = muted.then_some(now);
+    }
+
+    pub fn step(&mut self, now: Instant) {
+        if (self.shown_at).is_some_and(|shown| now >= shown + LOBBY_MUTE_SHOWN) {
+            self.shown_at = None;
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown_at.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_names_are_told_once_and_not_right_away() {
+        let mut alert = RenameAlert::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        alert.step(false, true, at(0));
+        assert_eq!(alert.shown(), None);
+        alert.step(true, true, at(1));
+        alert.step(true, true, at(5));
+        assert_eq!(alert.shown(), Some(RenameNews::Allowed));
+        alert.step(true, true, at(6));
+        assert_eq!(alert.shown(), Some(RenameNews::Used));
+        alert.close();
+        alert.step(true, true, at(7));
+        assert_eq!(alert.shown(), None);
+
+        let mut alert = RenameAlert::default();
+        alert.step(true, false, at(0));
+        alert.step(true, false, at(12));
+        assert_eq!(alert.shown(), None);
+        alert.step(true, true, at(40));
+        assert_eq!(alert.shown(), Some(RenameNews::Used));
+    }
+
+    #[test]
+    fn a_new_role_is_told_but_not_the_first_one() {
+        let start = Instant::now();
+        let mut alert = RoleAlert::default();
+        let mut shown = |role, seconds| {
+            alert.step(role, start + Duration::from_secs(seconds));
+            alert.shown()
+        };
+        let (presenter, attendee) = (Some(MeetingRole::Presenter), Some(MeetingRole::Attendee));
+        assert_eq!(shown(None, 0), None);
+        assert_eq!(shown(presenter, 1), None);
+        assert_eq!(shown(attendee, 2), attendee);
+        assert_eq!(shown(None, 3), attendee);
+        assert_eq!(shown(attendee, 14), None);
+        assert_eq!(shown(None, 15), None);
+        assert_eq!(shown(attendee, 16), None);
+        assert_eq!(shown(presenter, 17), presenter);
+    }
 
     #[test]
     fn the_end_is_told_once_five_minutes_before_and_goes_away() {
@@ -158,6 +300,20 @@ mod tests {
         assert_eq!(shown(true, 62), Some(true));
         assert_eq!(shown(false, 63), Some(false));
         assert_eq!(shown(false, 75), None);
+    }
+
+    #[test]
+    fn a_muted_lobby_stays_muted_after_its_notice() {
+        let start = Instant::now();
+        let mut mute = LobbyMute::default();
+        assert!(!mute.is_muted() && !mute.is_shown());
+        mute.set(true, start);
+        mute.step(start + Duration::from_secs(11));
+        assert!(mute.is_muted() && mute.is_shown());
+        mute.step(start + Duration::from_secs(12));
+        assert!(mute.is_muted() && !mute.is_shown());
+        mute.set(false, start);
+        assert!(!mute.is_muted() && !mute.is_shown());
     }
 
     #[test]

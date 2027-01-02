@@ -5,7 +5,7 @@ use calling::{TileDetail, VideoWant};
 use crate::model::{ActiveCall, CallModel, Focus, Tile};
 use crate::stage_layout::{
     Filmstrip, GalleryGrid, contain_size, filmstrip, focus_stage_size, gallery_cells, gallery_grid,
-    gallery_page_range, gallery_pages,
+    gallery_page_range, gallery_pages, side_gallery,
 };
 use crate::view_settings::CallLayout;
 
@@ -16,6 +16,9 @@ pub const FILMSTRIP_TILE_MAX: f32 = 220.;
 pub const PAGER_HEIGHT: f32 = 32.;
 const FALLBACK_STAGE: (f32, f32) = (900., 560.);
 const VIDEO_ASPECT: (f32, f32) = (16., 9.);
+const PANORAMA_ASPECT: (f32, f32) = (6.667, 1.);
+/// Of the stage. The rest belongs to the content.
+const PANORAMA_HEIGHT_MAX: f32 = 0.35;
 
 pub fn measured_stage(call: &ActiveCall) -> (f32, f32) {
     let (width, height) = call.stage_size.get();
@@ -174,13 +177,36 @@ fn promote_recent_speaker(model: &CallModel, others: &mut [&Tile], shown: usize)
     }
 }
 
+/// Narrower stages keep the people on top, so the shared content stays readable.
+const SIDE_GALLERY_MIN_STAGE: f32 = 720.;
+const SIDE_GALLERY_SHARE: f32 = 0.3;
+const SIDE_GALLERY_WIDTH: (f32, f32) = (200., 480.);
+
 pub struct StripSplit<'a> {
     pub others: Vec<&'a Tile>,
     pub plan: Filmstrip,
+    /// How many columns the people have right of the shared content, `None` while they are in one
+    /// row above it.
+    pub side_columns: Option<usize>,
 }
 
 pub fn strip_split(model: &CallModel, stage: (f32, f32)) -> StripSplit<'_> {
     let others = model.strip_tiles();
+    if !model.view.gallery_on_top && stage.0 >= SIDE_GALLERY_MIN_STAGE {
+        let (plan, columns) = side_gallery(
+            others.len(),
+            model.own_cells(),
+            (stage.0 * SIDE_GALLERY_SHARE).clamp(SIDE_GALLERY_WIDTH.0, SIDE_GALLERY_WIDTH.1),
+            stage.1 - 2. * GRID_PADDING,
+            STRIP_GAP,
+            FILMSTRIP_TILE_MAX,
+        );
+        return StripSplit {
+            others,
+            plan,
+            side_columns: Some(columns),
+        };
+    }
     let plan = filmstrip(
         others.len(),
         model.own_cells(),
@@ -188,7 +214,11 @@ pub fn strip_split(model: &CallModel, stage: (f32, f32)) -> StripSplit<'_> {
         STRIP_GAP,
         FILMSTRIP_TILE_MAX,
     );
-    StripSplit { others, plan }
+    StripSplit {
+        others,
+        plan,
+        side_columns: None,
+    }
 }
 
 /// The stage while the people fill it and the shared content is small above them.
@@ -204,6 +234,24 @@ pub fn beside_content(stage: (f32, f32)) -> BesideContent {
         content: (width, height),
         people: (stage.0, (stage.1 - GRID_PADDING - height).max(0.)),
     }
+}
+
+/// The wide picture of together mode above shared content.
+pub fn panorama_size(stage: (f32, f32)) -> (f32, f32) {
+    let place = (
+        (stage.0 - 2. * GRID_PADDING).max(0.),
+        stage.1 * PANORAMA_HEIGHT_MAX,
+    );
+    contain_size(place, PANORAMA_ASPECT)
+}
+
+/// The scene of together mode in the middle of its place.
+pub fn scene_size(place: (f32, f32)) -> (f32, f32) {
+    let padding = 2. * GRID_PADDING;
+    contain_size(
+        ((place.0 - padding).max(0.), (place.1 - padding).max(0.)),
+        VIDEO_ASPECT,
+    )
 }
 
 /// Device pixels of a tile `width` layout pixels wide, rounded up to 16 so a window that is
@@ -271,13 +319,30 @@ pub fn video_wants(
     };
     let strip_tile = |tile_mri: &str, width: f32| small(tile_mri, width, scale);
     if model.has_content() && !aside {
-        if model.effective_layout() == CallLayout::Content {
-            return Vec::new();
+        match model.effective_layout() {
+            CallLayout::Content => return Vec::new(),
+            CallLayout::Together => {
+                let wide = calling::together::TOGETHER_PANORAMA;
+                let (width, _) = panorama_size(stage);
+                return (model.together.has_panorama)
+                    .then(|| sized(wide, width, None))
+                    .into_iter()
+                    .collect();
+            }
+            _ => {}
         }
         let split = strip_split(model, stage);
         return split.others[..split.plan.overflow.shown]
             .iter()
             .map(|tile| strip_tile(&tile.mri, split.plan.tile_width))
+            .collect();
+    }
+    if model.effective_layout() == CallLayout::Together {
+        let shown = (scene_size(stage).0, None);
+        let bot = calling::together::TOGETHER_BOT_MRI;
+        return (model.together.bot_here)
+            .then(|| sized(bot, shown.0, shown.1))
+            .into_iter()
             .collect();
     }
     if model.effective_layout() == CallLayout::Speaker {
@@ -352,6 +417,7 @@ mod tests {
         RosterEntry {
             mri: format!("8:orgid:p{index}"),
             display_name: format!("P{index}"),
+            renamed: None,
             muted: false,
             on_hold: false,
             in_lobby: false,
@@ -359,9 +425,12 @@ mod tests {
             sharing: false,
             hand: None,
             spotlight: None,
+            manages_rooms: None,
             organizer: false,
             role: None,
             limits: Default::default(),
+            together_for_all: None,
+            has_panorama: false,
         }
     }
 
@@ -840,6 +909,7 @@ mod tests {
     #[test]
     fn the_share_strip_on_top_wants_video_for_every_shown_tile_and_none_behind_the_plus_tile() {
         let mut model = crowd(9);
+        model.view.gallery_on_top = true;
         model.apply(CallUpdate::ScreenShare(Some("8:orgid:p1".into())));
         let fitting = filmstrip(
             9,
@@ -855,5 +925,40 @@ mod tests {
             video_wants(&model, (1400., 800.), Some(1.), &[]).len(),
             fitting
         );
+    }
+
+    #[test]
+    fn a_wide_stage_shows_everybody_right_of_the_shared_content() {
+        let mut model = crowd(8);
+        model.apply(CallUpdate::ScreenShare(Some("8:orgid:p1".into())));
+        let wide = strip_split(&model, (1885., 940.));
+        assert_eq!(wide.side_columns, Some(2));
+        assert_eq!(wide.plan.overflow.hidden, 0);
+        assert_eq!(video_wants(&model, (1885., 940.), Some(1.), &[]).len(), 8);
+        assert_eq!(strip_split(&model, (700., 940.)).side_columns, None);
+
+        let mut large = crowd(15);
+        large.apply(CallUpdate::ScreenShare(Some("8:orgid:p1".into())));
+        assert!(video_wants(&large, (1885., 940.), Some(1.), &[]).len() <= GALLERY_MAX);
+
+        model.view.gallery_on_top = true;
+        let on_top = strip_split(&model, (1885., 940.));
+        assert_eq!(on_top.side_columns, None);
+        assert!(on_top.plan.overflow.hidden > 0);
+    }
+
+    #[test]
+    fn people_that_do_not_fit_beside_the_content_are_behind_a_plus_tile() {
+        let mut model = crowd(30);
+        model.apply(CallUpdate::ScreenShare(Some("8:orgid:p1".into())));
+        let stage = (1200., 640.);
+        let split = strip_split(&model, stage);
+        let columns = split.side_columns.unwrap();
+        let cells = split.plan.overflow.shown + 2;
+        let rows = cells.div_ceil(columns) as f32;
+        assert_eq!(split.plan.overflow.shown + split.plan.overflow.hidden, 30);
+        assert!(split.plan.tile_width >= 160.);
+        let height = rows * (split.plan.tile_height + STRIP_GAP) - STRIP_GAP;
+        assert!(height <= stage.1 - 2. * GRID_PADDING, "{height}");
     }
 }

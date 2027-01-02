@@ -11,18 +11,25 @@ use crate::i18n::tr;
 /// What Teams asks about first, because it changes the meeting for everybody.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeetingAction {
+    Start,
     End,
     MuteAll,
     LowerHands,
     AdmitAll,
     Lock,
     Spotlight(String),
+    TogetherForAll,
     Role(String, MeetingRole),
 }
 
 impl MeetingAction {
     fn keys(&self) -> (&'static str, Option<&'static str>, &'static str) {
         match self {
+            Self::Start => (
+                "calls.confirm.start_title",
+                None,
+                "calls.chrome.start_meeting",
+            ),
             Self::End => (
                 "calls.confirm.end_title",
                 Some("calls.confirm.end_detail"),
@@ -45,6 +52,11 @@ impl MeetingAction {
                 Some("calls.confirm.spotlight_detail"),
                 "calls.organizer.spotlight_all",
             ),
+            Self::TogetherForAll => (
+                "calls.together.confirm_title",
+                Some("calls.together.confirm_detail"),
+                "calls.together.turn_on",
+            ),
             Self::Role(_, MeetingRole::Attendee) => (
                 "calls.confirm.role_title",
                 None,
@@ -60,6 +72,7 @@ impl MeetingAction {
 
     fn run(self, state: &mut AppState, cx: &mut Context<AppState>) {
         match self {
+            Self::Start => state.start_meeting_for_all(),
             Self::End => state.end_meeting_for_all(cx),
             Self::MuteAll => state.mute_all_call(cx),
             Self::LowerHands => state.lower_all_call_hands(cx),
@@ -72,6 +85,7 @@ impl MeetingAction {
                     state.toggle_call_spotlight(mri, cx);
                 }
             }
+            Self::TogetherForAll => state.set_together_for_all(true),
             Self::Role(mri, role) => state.set_call_role(mri, role, cx),
         }
     }
@@ -130,12 +144,14 @@ mod tests {
         let _lock = locale_test_lock();
         let person = || "8:orgid:a".to_owned();
         for action in [
+            MeetingAction::Start,
             MeetingAction::End,
             MeetingAction::MuteAll,
             MeetingAction::LowerHands,
             MeetingAction::AdmitAll,
             MeetingAction::Lock,
             MeetingAction::Spotlight(person()),
+            MeetingAction::TogetherForAll,
             MeetingAction::Role(person(), MeetingRole::Attendee),
             MeetingAction::Role(person(), MeetingRole::Presenter),
         ] {

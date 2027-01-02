@@ -184,6 +184,60 @@ pub fn topic_request(region: &str, thread_id: &str, topic: &str) -> Request {
     )
 }
 
+/// Teams writes channel moderation settings as JSON text in the `channelSettings` thread property.
+pub fn channel_settings_request(
+    region: &str,
+    channel_id: &str,
+    settings: &crate::ChannelModerationSettings,
+) -> Request {
+    Request::with_body(
+        Method::Put,
+        format!(
+            "{}/{}/properties?name=channelSettings",
+            threads_url(region),
+            encode(channel_id)
+        ),
+        json!({ "channelSettings": settings.to_json_text() }),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeratorUpdate {
+    pub user_id: String,
+    pub is_moderator: bool,
+}
+
+/// Teams adds or removes standard-channel moderators via `PUT v1/threads/{channel}/members`
+/// (with `expiration: 0` when adding, and no `role` field).
+pub fn channel_moderator_request(
+    region: &str,
+    channel_id: &str,
+    updates: &[ModeratorUpdate],
+) -> Request {
+    let members: Vec<Value> = updates
+        .iter()
+        .map(|update| {
+            if update.is_moderator {
+                json!({
+                    "id": user_mri(&update.user_id),
+                    "isModerator": true,
+                    "expiration": 0,
+                })
+            } else {
+                json!({
+                    "id": user_mri(&update.user_id),
+                    "isModerator": false,
+                })
+            }
+        })
+        .collect();
+    Request::with_body(
+        Method::Put,
+        format!("{}/{}/members", threads_url(region), encode(channel_id)),
+        json!({ "members": members }),
+    )
+}
+
 /// Teams sets a group chat's picture as the thread property `picture`: `URL@` and the uploaded AMS view.
 pub fn picture_request(region: &str, thread_id: &str, picture_url: &str) -> Request {
     Request::with_body(
@@ -195,6 +249,16 @@ pub fn picture_request(region: &str, thread_id: &str, picture_url: &str) -> Requ
         ),
         json!({ PICTURE_PROPERTY: format!("{PICTURE_PREFIX}{picture_url}") }),
     )
+}
+
+/// Teams removes a group chat's picture ("Restore default avatar") by deleting the thread
+/// property `picture` on the middle tier, with no body; captured in Teams web with a work
+/// account and a test chat, 2026-12-31.
+pub fn remove_picture_request(mt_region: &str, thread_id: &str) -> Request {
+    Request::delete(format!(
+        "https://teams.cloud.microsoft/api/mt/{mt_region}/beta/threads/{}/properties/{PICTURE_PROPERTY}",
+        encode(thread_id)
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +308,24 @@ impl<T: MessageTransport> ThreadMembers<T> {
         now_ms: i64,
     ) -> Result<()> {
         let request = add_members_request(&self.region, thread_id, user_ids, share, now_ms);
+        ensure_success(&self.transport.send(request).await?)
+    }
+
+    pub async fn set_channel_settings(
+        &self,
+        channel_id: &str,
+        settings: &crate::ChannelModerationSettings,
+    ) -> Result<()> {
+        let request = channel_settings_request(&self.region, channel_id, settings);
+        ensure_success(&self.transport.send(request).await?)
+    }
+
+    pub async fn set_channel_moderators(
+        &self,
+        channel_id: &str,
+        updates: &[ModeratorUpdate],
+    ) -> Result<()> {
+        let request = channel_moderator_request(&self.region, channel_id, updates);
         ensure_success(&self.transport.send(request).await?)
     }
 
@@ -425,6 +507,17 @@ mod tests {
             request.body,
             Some(json!({"picture": format!("URL@{picture}")}))
         );
+    }
+
+    #[test]
+    fn removing_the_picture_deletes_the_thread_property_on_the_middle_tier() {
+        let request = remove_picture_request("emea", THREAD);
+        assert_eq!(request.method, Method::Delete);
+        assert_eq!(
+            request.url,
+            "https://teams.cloud.microsoft/api/mt/emea/beta/threads/19%3Aabc%40thread.v2/properties/picture"
+        );
+        assert_eq!(request.body, None);
     }
 
     #[test]

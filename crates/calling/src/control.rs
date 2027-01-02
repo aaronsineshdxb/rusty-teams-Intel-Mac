@@ -12,24 +12,28 @@ use crate::devices::{DeviceChoice, DeviceLists};
 use crate::diagnostics::{CallDiagnostics, StatsSample};
 use crate::effects::CameraEffects;
 use crate::error::{Error, Result};
+use crate::green_room::GreenRoom;
 use crate::health::CallHealth;
 use crate::hold::HoldState;
+use crate::interpretation::Interpretation;
 use crate::meeting_options::{MeetingOptions, OptionWrite};
 use crate::meeting_timer::{MeetingTimerAction, MeetingTimerState};
 use crate::mic_processing::MicSettings;
 use crate::mute::MuteCommand;
 use crate::organizer::{MeetingCapability, Modality};
+use crate::presenter_mode::PresenterMode;
 use crate::reaction::Reaction;
 use crate::recording::{CaptureStart, RecordingKind, StopScope};
 use crate::roster::{MeetingRole, RosterEntry};
 use crate::screen::{ShareKind, SharePicker, ShareSource};
 use crate::signaling::{Callee, MeetingTarget};
 use crate::state::CallState;
+use crate::together::{Seats, TogetherNews};
 use crate::transfer::Replacement;
 use crate::urgent::{Hold, Queued, Urgent};
 use crate::video_frame::{VideoHub, VideoKey, VideoPicture};
 use crate::video_layout::VideoWant;
-use crate::whiteboard::ContentShare;
+use crate::whiteboard::{BoardAddress, ContentShare, StageApp};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallCommand {
@@ -58,8 +62,10 @@ pub enum CallCommand {
     /// try again later.
     ShareLost(u64),
     SetShareSound(bool),
+    /// The others keep the last picture of the share and no computer sound.
+    PauseShare(bool),
     SetShareMotion(bool),
-    SetShareStandout(bool),
+    SetPresenterMode(PresenterMode),
     /// Lists the screens and windows and takes a thumbnail of each.
     RefreshShareSources,
     /// Lists the screens and windows without capturing them.
@@ -82,6 +88,13 @@ pub enum CallCommand {
         mri: String,
     },
     MuteAll,
+    /// Lets the attendees in, from the green room.
+    StartMeeting,
+    /// The name this meeting shows for you. Empty brings the own one back.
+    RenameSelf(String),
+    /// The address of a scene for together mode, for everyone.
+    ChooseTogetherScene(String),
+    TogetherForAll(bool),
     Spotlight {
         mri: String,
     },
@@ -108,6 +121,8 @@ pub enum CallCommand {
     Invite {
         callees: Vec<Callee>,
         group_thread: Option<String>,
+        /// The code of a room close by.
+        room_code: Option<u16>,
     },
     /// Takes a person out of another call and into this one.
     Merge {
@@ -116,6 +131,8 @@ pub enum CallCommand {
         group_thread: Option<String>,
     },
     BreakoutRooms(RoomsRequest),
+    /// Takes over the breakout rooms from whoever manages them now.
+    ManageBreakoutRooms,
     LoadMeetingOptions,
     SaveMeetingOptions(Vec<OptionWrite>),
     SetCaptions(bool),
@@ -144,7 +161,18 @@ pub enum CallCommand {
     OpenWhiteboard {
         title: String,
     },
+    /// Shares the board of the meeting with everybody.
+    ShareBoard {
+        title: String,
+    },
+    /// Shows the page of an app to everybody, with the same session as a board.
+    ShareApp(StageApp),
+    /// The page of our shared board has a new address.
+    BoardAddress(BoardAddress),
+    StopBoard,
     MeetingTimer(MeetingTimerAction),
+    /// The language group to listen to, None for the original sound.
+    ListenTo(Option<String>),
     Hangup,
     EndMeeting,
 }
@@ -209,11 +237,14 @@ pub enum CallUpdate {
         picture: Arc<VideoPicture>,
     },
     ShareSound(bool),
+    SharePaused(bool),
     OwnHand(Option<u64>),
     Reaction {
         mri: String,
         reaction: Reaction,
     },
+    TogetherScene(TogetherNews),
+    TogetherSeats(Seats),
     Captions(CaptionState),
     Caption(CaptionEntry),
     BlurTiming(f32),
@@ -237,11 +268,17 @@ pub enum CallUpdate {
     HeldForSwitch,
     Whiteboard(Option<ContentShare>),
     WhiteboardUrl(String),
+    /// The board or app that we share.
+    OwnBoard(Option<ContentShare>),
+    /// The app did not get on the stage.
+    AppNotShared(StageApp),
     BreakoutMove(BreakoutMove),
     BreakoutRoom {
         main: MeetingTarget,
     },
-    /// What the service has after a request of the organizer.
+    /// The people who manage the rooms beside the organizer.
+    BreakoutManagers(Vec<String>),
+    /// What the service has after a request about the rooms.
     BreakoutRooms(std::result::Result<MeetingRooms, String>),
     /// The threads of the rooms that are open now.
     OpenBreakoutRooms(Vec<String>),
@@ -269,6 +306,8 @@ pub enum CallUpdate {
     },
     MeetingTenant(String),
     MeetingTimer(MeetingTimerState),
+    Interpretation(Interpretation),
+    GreenRoom(GreenRoom),
     Notice(String),
 }
 
@@ -683,6 +722,7 @@ mod tests {
             id,
             kind: crate::screen::ShareKind::Screen,
             title: String::new(),
+            camera: None,
         };
         let (handle, mut control) = call_channel();
         control.defer(CallCommand::StartShare(source(1)));

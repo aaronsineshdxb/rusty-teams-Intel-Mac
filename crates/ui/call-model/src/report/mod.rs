@@ -199,7 +199,9 @@ impl CallRecorder {
                 self.confirm("mute");
             }
             CallUpdate::Camera(_) => self.confirm("camera"),
-            CallUpdate::LocalShare(_) | CallUpdate::ShareSound(_) => self.confirm("share"),
+            CallUpdate::LocalShare(_) | CallUpdate::ShareSound(_) | CallUpdate::SharePaused(_) => {
+                self.confirm("share")
+            }
             CallUpdate::Hold(state) => {
                 self.states
                     .push((at_ms, format!("hold {}", hold_name(*state))));
@@ -230,6 +232,13 @@ impl CallRecorder {
             CallUpdate::Roster(entries) => {
                 for entry in entries {
                     self.remember_person(&entry.mri, &entry.display_name);
+                    // Both names have to be hidden in the report.
+                    if let Some(name) = &entry.renamed {
+                        let person = (entry.mri.clone(), name.clone());
+                        if !self.people.contains(&person) {
+                            self.people.push(person);
+                        }
+                    }
                 }
                 self.others_unmuted = entries
                     .iter()
@@ -323,9 +332,10 @@ fn describe(command: &CallCommand) -> Option<(&'static str, String)> {
             format!("start {}", format!("{:?}", source.kind).to_lowercase()),
         ),
         StopShare => ("share", "stop".to_owned()),
+        PauseShare(on) => ("share", (if *on { "pause" } else { "resume" }).to_owned()),
         SetShareSound(on) => ("share", format!("sound {}", on_off(*on))),
         SetShareMotion(on) => ("share", format!("motion {}", on_off(*on))),
-        SetShareStandout(on) => ("share", format!("standout {}", on_off(*on))),
+        SetPresenterMode(mode) => ("share", format!("presenter mode {}", mode.name())),
         HoldForSwitch => ("hold", "hold for meeting switch".to_owned()),
         Hold(on) => ("hold", (if *on { "hold" } else { "resume" }).to_owned()),
         Transfer { target, replaces } => {
@@ -339,13 +349,14 @@ fn describe(command: &CallCommand) -> Option<(&'static str, String)> {
         Invite {
             callees,
             group_thread,
+            room_code,
         } => {
-            let group = if group_thread.is_some() {
-                ", into a group chat"
-            } else {
-                ""
+            let how = match (group_thread, room_code) {
+                (Some(_), _) => ", into a group chat",
+                (None, Some(_)) => ", a room close by",
+                (None, None) => "",
             };
-            ("add people", format!("{} invited{group}", callees.len()))
+            ("add people", format!("{} invited{how}", callees.len()))
         }
         Merge { callee, .. } => ("merge calls", format!("take over {}", callee.mri)),
         StartRecording { kind, language, .. } => {
@@ -364,7 +375,14 @@ fn describe(command: &CallCommand) -> Option<(&'static str, String)> {
         AdmitAll => ("people action", "admit all".to_owned()),
         Deny { mri } => ("people action", format!("deny {mri}")),
         MuteParticipant { mri } => ("people action", format!("mute {mri}")),
+        RenameSelf(_) => ("people action", "change the own name".to_owned()),
+        StartMeeting => ("people action", "start the meeting".to_owned()),
         MuteAll => ("people action", "mute all".to_owned()),
+        ChooseTogetherScene(_) => ("layout", "together mode scene".to_owned()),
+        TogetherForAll(on) => (
+            "layout",
+            format!("together mode for everyone {}", on_off(*on)),
+        ),
         Spotlight { mri } => ("people action", format!("spotlight {mri}")),
         StopSpotlight { mri } => ("people action", format!("stop spotlight {mri}")),
         RemoveParticipant { mri } => ("people action", format!("remove {mri}")),
@@ -390,6 +408,9 @@ fn describe(command: &CallCommand) -> Option<(&'static str, String)> {
         ),
         EndMeeting => ("people action", "end meeting for all".to_owned()),
         OpenWhiteboard { .. } => ("whiteboard", "open".to_owned()),
+        ShareBoard { .. } => ("whiteboard", "share".to_owned()),
+        ShareApp(_) => ("app", "share".to_owned()),
+        StopBoard => ("whiteboard", "stop sharing".to_owned()),
         Hangup => ("hangup", "local".to_owned()),
         _ => return None,
     })

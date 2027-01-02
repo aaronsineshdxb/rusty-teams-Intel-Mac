@@ -15,6 +15,7 @@ use super::{
 use crate::app_state::{AppEvent, AppHandle, AppState, Mode};
 use crate::loaded_orgs::GuestSetup;
 use crate::org_actions::{OpenTarget, OrgRequest};
+use crate::views::org_activity::{OTHER_ORGS_TAG, OrgActivityBar};
 use crate::views::shell::install_globals;
 use crate::views::status_menu::own_status_button;
 
@@ -36,8 +37,8 @@ fn setup(account: &str) -> GuestSetup {
         start_org: None,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         browser: None,
-        #[cfg(windows)]
-        task_dialog_host: None,
+        #[cfg(any(windows, target_os = "macos"))]
+        webview: None,
         web_pages: None,
         diagnostics: Default::default(),
     }
@@ -150,7 +151,11 @@ fn an_added_account_comes_to_the_window_and_the_list_keeps_it(cx: &mut TestAppCo
     let mut list = Accounts::only(Some("first".to_owned()));
     list.add(Some("second".to_owned()));
     list.show(Some("second".to_owned()));
+    cx.executor().allow_parking();
     cx.update(|cx| {
+        // The demo gives the agents of its first account access.
+        super::start_agents(&first, cx);
+        super::start_agents(&second, cx);
         assert!(!can_add_account(cx));
         let opener = Opener {
             list,
@@ -181,6 +186,9 @@ fn an_added_account_comes_to_the_window_and_the_list_keeps_it(cx: &mut TestAppCo
             .store
             .set_meta("appearance.settings", "dark")
             .unwrap();
+        let agents = crate::agent_api::of(&homes[2].read(cx).store, cx);
+        assert!(agents.is_some(), "agents can work in it at once");
+        assert!(!crate::agent_api::policy(&homes[2].read(cx).store, cx).enabled);
         let shared = first.read(cx).store.meta("appearance.settings").unwrap();
         assert_eq!(shared.as_deref(), Some("dark"));
     });
@@ -213,4 +221,107 @@ fn an_account_that_is_not_signed_in_has_the_menu_that_leads_back(cx: &mut TestAp
     assert!(!shown(window), "one account alone waits without a menu");
     window.update(|_, cx| install_globals(&first, UserInput::new(), cx));
     assert!(shown(window));
+}
+
+#[gpui_kit::test]
+fn a_link_opened_while_the_state_changes_reaches_the_browser(cx: &mut TestAppContext) {
+    let (_, first, _second) = two_accounts(cx);
+    cx.update(|cx| install_globals(&first, UserInput::new(), cx));
+    let sheet = "https://contoso.sharepoint.com/sites/Dev/costs.xlsx";
+    first.update(cx, |_, cx| app_base::open_link::open_url(cx, sheet));
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url(), Some(format!("{sheet}?web=1")));
+}
+
+#[gpui_kit::test]
+fn the_app_bar_shows_and_pins_the_activity_of_another_account(cx: &mut TestAppContext) {
+    let (accounts, first, second) = two_accounts(cx);
+    for (state, name) in [(&first, "first"), (&second, "second")] {
+        state.update(cx, |state, _| state.account = Account::named(name).unwrap());
+    }
+    cx.update(|cx| install_globals(&first, UserInput::new(), cx));
+    let bar = cx.new(|_| OrgActivityBar::new(first.clone()));
+    let shown = bar.clone();
+    let (_, window) = cx.add_window_view(|_, _| Corner(shown));
+    let press = |window: &mut gpui_kit::VisualTestContext, tag: &'static str| {
+        draw(window);
+        let bounds = window
+            .debug_bounds(tag)
+            .unwrap_or_else(|| panic!("{tag} is not there"));
+        window.simulate_click(bounds.center(), Default::default());
+        draw(window);
+    };
+    let there = |window: &mut gpui_kit::VisualTestContext, tag: &'static str| {
+        draw(window);
+        window.debug_bounds(tag).is_some()
+    };
+    const UNREAD_CHATS: &str = "rail.unread_chats-second/";
+    assert!(!there(window, UNREAD_CHATS));
+    press(window, OTHER_ORGS_TAG);
+    assert!(there(window, UNREAD_CHATS));
+
+    press(window, "org-pin/second/");
+    assert!(!there(window, UNREAD_CHATS), "the panel closes");
+    let saved = first.read_with(window, |state, _| {
+        state.store.meta("appearance.pinned_orgs").unwrap()
+    });
+    assert_eq!(saved.as_deref(), Some("second/"));
+    press(window, OTHER_ORGS_TAG);
+    assert!(
+        !there(window, UNREAD_CHATS),
+        "a pinned org has a place of its own"
+    );
+    window.simulate_keystrokes("escape");
+    press(window, "pinned-org/second/");
+    press(window, UNREAD_CHATS);
+    window.update(|_, cx| assert_eq!(accounts.read(cx).shown(cx), second));
+}
+
+struct Corner(Entity<OrgActivityBar>);
+
+impl Render for Corner {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().items_end().child(self.0.clone())
+    }
+}
+
+fn draw(window: &mut gpui_kit::VisualTestContext) {
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn every_account_gets_agent_access_of_its_own(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        let [first, second] = ["first", "second"].map(|name| {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            cx.new(|_| {
+                let mut state = AppState::new(store, Mode::default());
+                state.account = Account::named(name).unwrap();
+                state
+            })
+        });
+        super::start_agents(&first, cx);
+        super::start_agents(&second, cx);
+        let accounts = install(first.clone(), setup("first"), cx);
+        accounts.update(cx, |accounts, cx| {
+            accounts.add(second.clone(), setup("second"), cx)
+        });
+        let [first, second] = [first, second].map(|state| state.read(cx).store.clone());
+        crate::agent_api::update_policy(&second, cx, |policy| policy.write = true);
+        assert!(crate::agent_api::policy(&second, cx).write);
+        assert!(!crate::agent_api::policy(&second, cx).enabled);
+        assert_eq!(
+            crate::agent_api::policy(&first, cx),
+            mcp::AgentPolicy::default()
+        );
+        assert_eq!(crate::agent_api::command_account(&first, cx), None);
+        let command = crate::agent_api::command_account(&second, cx);
+        assert_eq!(command.as_deref(), Some("teams --account second"));
+    });
 }

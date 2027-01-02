@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use gpui_kit::*;
 use store::MessageRecord;
 
@@ -24,9 +25,10 @@ impl ConversationView {
         let engine = engine.filter(|_| !mode.read_only);
         let personal_session = state.personal_session.clone().filter(|_| !mode.read_only);
         if mode.demo {
-            self.remember_delete(&record, cx);
+            self.remember_delete(&record, Utc::now(), cx);
             if let Some(proposal_id) = &proposal_id {
                 crate::agent_api::resolve_reaction_proposal(
+                    &self.store(cx),
                     &record.conversation_id,
                     message_id,
                     proposal_id,
@@ -48,17 +50,17 @@ impl ConversationView {
         }
         if proposal_id
             .as_ref()
-            .is_some_and(|id| !crate::agent_api::begin_reaction_execution(id, cx))
+            .is_some_and(|id| !crate::agent_api::begin_reaction_execution(&self.store(cx), id, cx))
         {
             return;
         }
         if !self.app.update(cx, |state, _| {
             state
                 .restorable_deletes
-                .begin(&record.conversation_id, message_id)
+                .begin(&state.store, &record.conversation_id, message_id)
         }) {
             if let Some(proposal_id) = &proposal_id {
-                crate::agent_api::release_reaction_execution(proposal_id, cx);
+                crate::agent_api::release_reaction_execution(&self.store(cx), proposal_id, cx);
             }
             return;
         }
@@ -82,6 +84,7 @@ impl ConversationView {
                     .map_err(|error| error.to_string())
             }
         });
+        let agent_store = self.store(cx);
         cx.spawn(async move |this, cx| {
             let error = match receiver.await {
                 Ok(Ok(())) => None,
@@ -90,6 +93,7 @@ impl ConversationView {
             };
             app.update(cx, |state, _| {
                 state.restorable_deletes.finish(
+                    &state.store,
                     &failed_conversation,
                     &failed_message,
                     error.is_none(),
@@ -99,10 +103,11 @@ impl ConversationView {
             if let Some(proposal_id) = &proposal_id {
                 cx.update(|cx| {
                     if error.is_some() {
-                        crate::agent_api::release_reaction_execution(proposal_id, cx);
+                        crate::agent_api::release_reaction_execution(&agent_store, proposal_id, cx);
                         return;
                     }
                     crate::agent_api::resolve_reaction_proposal(
+                        &agent_store,
                         &failed_conversation,
                         &failed_message,
                         proposal_id,
@@ -144,13 +149,16 @@ impl ConversationView {
             return;
         }
         let forgotten = self.app.update(cx, |state, _| {
-            state
-                .restorable_deletes
-                .forget(&record.conversation_id, &record.message_id)
+            state.restorable_deletes.forget(
+                &state.store,
+                &record.conversation_id,
+                &record.message_id,
+            )
         });
-        if !forgotten {
+        let Some(deleted_at) = forgotten else {
+            self.rebuild(false, cx);
             return;
-        }
+        };
         let engine = engine.filter(|_| !mode.demo);
         let personal_session = personal_session.filter(|_| !mode.demo);
         self.store_deleted(record.clone(), false, cx);
@@ -178,7 +186,7 @@ impl ConversationView {
                 return;
             }
             this.update(cx, |this, cx| {
-                this.remember_delete(&record, cx);
+                this.remember_delete(&record, deleted_at, cx);
                 this.store_deleted(record, true, cx);
                 this.show_notice(&restore_failed_notice(), cx);
             })
@@ -187,11 +195,19 @@ impl ConversationView {
         .detach();
     }
 
-    fn remember_delete(&mut self, record: &MessageRecord, cx: &mut Context<Self>) {
+    fn remember_delete(
+        &mut self,
+        record: &MessageRecord,
+        deleted_at: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) {
         self.app.update(cx, |state, _| {
-            state
-                .restorable_deletes
-                .remember(&record.conversation_id, &record.message_id)
+            state.restorable_deletes.remember(
+                &state.store,
+                &record.conversation_id,
+                &record.message_id,
+                deleted_at,
+            )
         });
     }
 

@@ -141,6 +141,143 @@ async fn a_reply_to_thread_and_chat_is_flagged_and_marked() {
 }
 
 #[tokio::test]
+async fn a_reply_to_thread_and_channel_goes_through_chatsvc_flagged_and_marked() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    let shared = MessageExtras {
+        share_in_main: true,
+        ..Default::default()
+    };
+    let sent = engine
+        .send_message_with_extras(CHANNEL, "<p>yes</p>", Some("m0030"), &[], &shared)
+        .await
+        .unwrap();
+    assert!(
+        !fake.calls().contains(&"reply to m0030".to_owned()),
+        "Graph has no flag for it"
+    );
+    {
+        let posts = fake.chatsvc_posts.lock().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, format!("{CHANNEL};messageid=m0030"));
+        assert_eq!(posts[0].3["isSharedInMain"], true);
+    }
+    let marked = engine.store().shared_reply_ids(CHANNEL).unwrap();
+    assert_eq!(marked.into_iter().collect::<Vec<_>>(), [sent.message_id]);
+
+    // Only for the thread it stays a Graph reply, as before.
+    engine
+        .send_message_with_extras(
+            CHANNEL,
+            "<p>no</p>",
+            Some("m0030"),
+            &[],
+            &MessageExtras::default(),
+        )
+        .await
+        .unwrap();
+    assert!(fake.calls().contains(&"reply to m0030".to_owned()));
+    assert_eq!(fake.chatsvc_posts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_shared_channel_reply_with_a_mention_chatsvc_cannot_write_is_refused() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    let shared = MessageExtras {
+        share_in_main: true,
+        ..Default::default()
+    };
+    let squad = [MentionInput::team("team-1", "Squad")];
+    let sent = engine
+        .send_message_with_extras(CHANNEL, "@Squad", Some("m0030"), &squad, &shared)
+        .await;
+    assert!(matches!(sent, Err(Error::Unsupported(_))), "{sent:?}");
+    assert!(fake.chatsvc_posts.lock().unwrap().is_empty());
+    assert!(!fake.calls().contains(&"reply to m0030".to_owned()));
+}
+
+#[tokio::test]
+async fn a_quoted_reply_to_thread_and_channel_is_flagged_and_never_falls_back_to_graph() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    let shared = MessageExtras {
+        share_in_main: true,
+        ..Default::default()
+    };
+    let sent = engine
+        .reply_to_with_extras(CHANNEL, "m0030", "<p>answer</p>", &[], &shared)
+        .await
+        .unwrap();
+    assert!(!fake.calls().contains(&"reply to m0030".to_owned()));
+    {
+        let posts = fake.chatsvc_posts.lock().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, format!("{CHANNEL};messageid=m0030"));
+        assert_eq!(posts[0].3["isSharedInMain"], true);
+    }
+    assert!(
+        engine
+            .store()
+            .shared_reply_ids(CHANNEL)
+            .unwrap()
+            .contains(&sent.message_id)
+    );
+
+    // What chatsvc cannot write for a channel is refused: Graph would drop the flag.
+    let picture = HostedImage {
+        content_type: "image/png".into(),
+        bytes: Arc::new(vec![9]),
+    };
+    let with_picture = MessageExtras {
+        images: vec![picture],
+        ..shared.clone()
+    };
+    let squad = [MentionInput::team("team-1", "Squad")];
+    let refused = [
+        engine
+            .reply_to_with_extras(CHANNEL, "m0030", "<p>look</p>", &[], &with_picture)
+            .await,
+        engine
+            .reply_to_with_extras(CHANNEL, "m0030", "@Squad", &squad, &shared)
+            .await,
+    ];
+    for result in refused {
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    }
+    assert!(!fake.calls().contains(&"reply to m0030".to_owned()));
+    assert_eq!(
+        fake.chatsvc_posts.lock().unwrap().len(),
+        1,
+        "nothing else was sent"
+    );
+}
+
+#[tokio::test]
+async fn a_picture_in_a_reply_to_thread_and_channel_is_refused_not_sent_for_the_thread_alone() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    let extras = MessageExtras {
+        share_in_main: true,
+        images: vec![HostedImage {
+            content_type: "image/png".into(),
+            bytes: Arc::new(vec![9]),
+        }],
+        ..Default::default()
+    };
+    let sent = engine
+        .send_message_with_extras(CHANNEL, "<p>look</p>", Some("m0030"), &[], &extras)
+        .await;
+    assert!(matches!(sent, Err(Error::Unsupported(_))), "{sent:?}");
+    assert!(fake.chatsvc_posts.lock().unwrap().is_empty());
+    assert!(!fake.calls().contains(&"reply to m0030".to_owned()));
+}
+
+#[tokio::test]
 async fn a_first_voice_message_makes_the_chat_before_the_upload() {
     let fake = Arc::new(Fake::default());
     let engine = engine_with(&fake, small_pages());
@@ -156,6 +293,25 @@ async fn a_first_voice_message_makes_the_chat_before_the_upload() {
     let cards = fake.chatsvc_posts.lock().unwrap()[0].3["cards"].clone();
     assert!(cards.as_str().unwrap().contains("PT4S"), "{cards}");
     assert_eq!(engine.open_conversation(&new).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_first_video_clip_makes_the_chat_before_the_upload() {
+    let fake = Arc::new(Fake::default());
+    let engine = engine_with(&fake, small_pages());
+    let old = engine.create_one_on_one("user-ada").await.unwrap();
+    let new = format!("19:{ME}_user-ada@unq.gbl.spaces");
+    *fake.created_one_on_one_id.lock().unwrap() = Some(new.clone());
+    let clip = teams_core::ClipUpload {
+        video: vec![1, 2, 3],
+        thumbnail: vec![4],
+        language: "en-us".to_owned(),
+    };
+    let uploaded = engine.upload_clip(&old, &clip).await.unwrap();
+    assert_eq!(uploaded.conversation_id, new);
+    assert!(uploaded.thumbnail_url.ends_with("/views/thumbnail"));
+    assert!(fake.calls().ends_with(&[format!("ams clip {new} 3")]));
+    assert!(fake.chatsvc_posts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -455,6 +611,9 @@ async fn the_notes_chat_takes_every_write_without_a_graph_chat_lookup() {
     let engine = chat_engine(&fake, small_pages()).await;
     let extras = MessageExtras {
         new_file_count: 0,
+        placed_pictures: Vec::new(),
+        removed_files: Vec::new(),
+        cards: Vec::new(),
         kept: Vec::new(),
         images: vec![HostedImage {
             content_type: "image/png".into(),
@@ -464,6 +623,8 @@ async fn the_notes_chat_takes_every_write_without_a_graph_chat_lookup() {
         importance: None,
         links_json: None,
         share_in_main: false,
+        limit_replies: false,
+        cross_post_channels: Vec::new(),
         client_message_id: None,
     };
 
@@ -753,6 +914,19 @@ async fn local_search_finds_cached_messages_and_titles() {
     );
 }
 #[tokio::test]
+async fn a_saved_change_is_no_failure_when_reading_it_again_fails() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(2));
+    let engine = chat_engine(&fake, small_pages()).await;
+    engine.fetch_newer(CHAT).await.unwrap();
+    fake.set_chat_messages(Vec::new());
+    assert!(engine.refresh_message(CHAT, "m0001").await.is_err());
+    engine.edit_message(CHAT, "m0001", "new").await.unwrap();
+    engine.set_reaction(CHAT, "m0001", "like").await.unwrap();
+    engine.unset_reaction(CHAT, "m0001", "like").await.unwrap();
+}
+
+#[tokio::test]
 async fn an_edit_adds_a_file_and_a_picture_once() {
     let fake = Arc::new(Fake::default());
     fake.set_chat_messages(numbered(2));
@@ -795,6 +969,77 @@ async fn an_edit_adds_a_file_and_a_picture_once() {
     let edit = edit.unwrap();
     assert!(!edit.contains("hostedContents"), "{edit}");
     assert_eq!(edit.matches("<img").count(), 1);
+}
+#[tokio::test]
+async fn an_edit_takes_a_file_out_of_the_message() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(2));
+    let engine = chat_engine(&fake, small_pages()).await;
+    engine.fetch_newer(CHAT).await.unwrap();
+    let files = ["f1", "f2"].map(|id| graph::FileReference {
+        attachment_id: id.into(),
+        content_url: format!("https://files.example/{id}.pdf"),
+        name: format!("{id}.pdf"),
+    });
+    let mut cached = engine.store().messages(CHAT, None, 10).unwrap().remove(0);
+    let message_id = cached.message_id.clone();
+    teams_core::add_files(&mut cached, &files);
+    engine.store().upsert_messages(&[cached.clone()]).unwrap();
+    let added = MessageExtras {
+        removed_files: vec!["f1".into()],
+        ..MessageExtras::default()
+    };
+    engine
+        .edit_post_with(CHAT, &message_id, "<p>new</p>", &[], None, &added)
+        .await
+        .unwrap();
+    let sent = fake.extras_sent.lock().unwrap().last().unwrap().clone();
+    assert_eq!(sent.files, [files[1].clone()]);
+    assert_eq!(sent.removed_files, ["f1"]);
+    assert!(sent.new_files().is_empty());
+    teams_core::remove_files(&mut cached, &added.removed_files);
+    let left: Vec<_> = teams_core::files(&cached)
+        .into_iter()
+        .map(|file| file.name)
+        .collect();
+    assert_eq!(left, ["f2.pdf"]);
+}
+#[tokio::test]
+async fn an_edit_leaves_the_pictures_its_text_places_alone() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(2));
+    let engine = chat_engine(&fake, small_pages()).await;
+    engine.fetch_newer(CHAT).await.unwrap();
+    let mut cached = engine.store().messages(CHAT, None, 10).unwrap().remove(0);
+    let message_id = cached.message_id.clone();
+    cached.body_html = r#"<p><img src="https://pictures.example/a"></p><p><img src="https://pictures.example/b"></p>"#.into();
+    engine.store().upsert_messages(&[cached]).unwrap();
+    let added = MessageExtras {
+        placed_pictures: vec![
+            "https://pictures.example/a".into(),
+            "https://pictures.example/b".into(),
+        ],
+        ..MessageExtras::default()
+    };
+    engine
+        .edit_post_with(
+            CHAT,
+            &message_id,
+            r#"<p>one</p><p><img src="https://pictures.example/b"></p><p>two</p>"#,
+            &[],
+            None,
+            &added,
+        )
+        .await
+        .unwrap();
+    let calls = fake.calls();
+    let edit = calls.iter().find(|call| call.starts_with("edit ")).unwrap();
+    assert!(!edit.contains("pictures.example/a"), "{edit}");
+    assert_eq!(edit.matches("pictures.example/b").count(), 1, "{edit}");
+    assert!(
+        edit.contains(r#"one</p><p><img src="https://pictures.example/b"></p><p>two"#),
+        "{edit}"
+    );
 }
 #[tokio::test]
 async fn editing_a_reply_keeps_its_reference_before_and_after_sync() {
@@ -1472,7 +1717,7 @@ fn directory_user(id: &str, name: &str) -> User {
     .unwrap()
 }
 #[tokio::test]
-async fn people_candidates_list_members_first_then_the_directory_without_duplicates() {
+async fn people_candidates_are_the_members_of_the_chat_without_duplicates() {
     let fake = Arc::new(Fake::default());
     *fake.directory_users.lock().unwrap() = vec![
         directory_user("user-me", "Me Myself"),
@@ -1498,12 +1743,10 @@ async fn people_candidates_list_members_first_then_the_directory_without_duplica
         .iter()
         .map(|candidate| candidate.display_name())
         .collect();
-    assert_eq!(names, ["Ada Example", "Adam Directory", "Everyone"]);
+    assert_eq!(names, ["Ada Example", "Everyone"]);
     assert!(
         matches!(&found[0], MentionCandidate::Person(person) if person.source == PersonSource::Member)
     );
-    assert!(!found[0].is_not_in_chat());
-    assert!(found[1].is_not_in_chat());
 
     engine.mention_candidates(CHAT, "ada", 10).await.unwrap();
     engine.search_people("ADA").await.unwrap();
@@ -1518,19 +1761,10 @@ async fn people_candidates_list_members_first_then_the_directory_without_duplica
     assert_eq!(candidate_names(&cut), ["Ada Example", "Everyone"]);
     assert!(engine.mention_candidates("unknown", "a", 5).await.is_err());
 
-    // Fake::search_people ignores the query, so return only the non-member directory hit here.
+    // Fake::search_people ignores the query.
     *fake.directory_users.lock().unwrap() = vec![directory_user("user-adam", "Adam Directory")];
-    let everyone = engine.mention_candidates(CHAT, "every", 10).await.unwrap();
-    assert!(
-        matches!(
-            everyone[..],
-            [
-                MentionCandidate::Person(_),
-                MentionCandidate::Everyone { .. }
-            ]
-        ),
-        "below the directory hits too: {everyone:?}"
-    );
+    let outsider = engine.mention_candidates(CHAT, "adam", 10).await.unwrap();
+    assert_eq!(candidate_names(&outsider), ["Everyone"]);
 }
 #[tokio::test]
 async fn everyone_is_last_in_group_and_meeting_chats_whatever_is_typed() {
@@ -1574,7 +1808,7 @@ async fn an_everyone_mention_is_sent_in_a_meeting_chat() {
     assert_eq!(mentions[0]["mentionType"], "everyone");
 }
 #[tokio::test]
-async fn directory_hits_are_not_marked_where_the_members_are_unknown() {
+async fn directory_hits_are_offered_only_where_the_members_are_unknown() {
     let fake = Arc::new(Fake::default());
     *fake.directory_users.lock().unwrap() = vec![directory_user("user-adam", "Adam Directory")];
     let engine = chat_engine(&fake, small_pages()).await;
@@ -1583,16 +1817,16 @@ async fn directory_hits_are_not_marked_where_the_members_are_unknown() {
         user_id: Some(user_id.to_owned()),
         display_name: user_id.to_owned(),
     };
-    for (members, marked) in [
-        (vec![], false),
-        (vec![member("user-bob")], false),
-        (vec![member(ME)], true),
+    for (members, offered) in [
+        (vec![], true),
+        (vec![member("user-bob")], true),
+        (vec![member(ME)], false),
     ] {
         chat.members = members;
         engine.store().upsert_chats(&[chat.clone()]).unwrap();
         let found = engine.mention_candidates(CHAT, "adam", 10).await.unwrap();
-        assert_eq!(candidate_names(&found), ["Adam Directory", "Everyone"]);
-        assert_eq!(found[0].is_not_in_chat(), marked);
+        let names = candidate_names(&found);
+        assert_eq!(names.contains(&"Adam Directory"), offered, "{names:?}");
     }
 }
 #[tokio::test]
@@ -1613,6 +1847,10 @@ async fn directory_accounts_without_an_email_address_are_not_offered() {
         directory_user("user-adam", "Adam Directory"),
     ];
     let engine = chat_engine(&fake, small_pages()).await;
+    // Without its members a chat offers people from the directory.
+    let mut chat = engine.store().chat(CHAT).unwrap().unwrap();
+    let members = std::mem::take(&mut chat.members);
+    engine.store().upsert_chats(&[chat.clone()]).unwrap();
     let found = engine.mention_candidates(CHAT, "adam", 10).await.unwrap();
     let names: Vec<&str> = found
         .iter()
@@ -1620,9 +1858,7 @@ async fn directory_accounts_without_an_email_address_are_not_offered() {
         .collect();
     assert_eq!(names, ["Adam Directory", "Everyone"]);
 
-    // The chat member holds no address locally and stays; a typed address keeps its hit.
-    let member = engine.mention_candidates(CHAT, "ada ex", 10).await.unwrap();
-    assert_eq!(member[0].display_name(), "Ada Example");
+    // A typed address keeps its hit.
     let by_address = engine
         .mention_candidates(CHAT, "adm-adam@example.test", 10)
         .await
@@ -1632,9 +1868,15 @@ async fn directory_accounts_without_an_email_address_are_not_offered() {
             .iter()
             .any(|candidate| candidate.display_name() == "Adam Directory (Admin)")
     );
+
+    // The chat member holds no address locally and stays.
+    chat.members = members;
+    engine.store().upsert_chats(&[chat]).unwrap();
+    let member = engine.mention_candidates(CHAT, "ada ex", 10).await.unwrap();
+    assert_eq!(member[0].display_name(), "Ada Example");
 }
 #[tokio::test]
-async fn chat_members_are_found_by_directory_id_and_alias_without_not_in_chat_mark() {
+async fn chat_members_are_found_by_directory_id_and_alias() {
     let fake = Arc::new(Fake::default());
     let member_with_alias: User = serde_json::from_value(json!({
         "id": "user-member-cjk",
@@ -1669,24 +1911,20 @@ async fn chat_members_are_found_by_directory_id_and_alias_without_not_in_chat_ma
     ];
     engine.store().upsert_chats(&[chat]).unwrap();
 
-    // Alias match where neither displayName nor mail contains the query ("li") ranks member
-    // before a non-member directory hit even when the outsider arrives first, and keeps
-    // PersonSource::Member.
+    // Neither the name nor the mail of the member has the query ("li"). The other person whose
+    // name has it is not in the chat.
     *fake.directory_users.lock().unwrap() = vec![outsider, member_with_alias.clone()];
     let by_alias = engine.mention_candidates(CHAT, "@li", 10).await.unwrap();
     let names: Vec<&str> = by_alias
         .iter()
         .map(|candidate| candidate.display_name())
         .collect();
-    assert_eq!(names, ["林偉", "Lin Outsider", "Everyone"]);
+    assert_eq!(names, ["林偉", "Everyone"]);
     assert!(
         matches!(&by_alias[0], MentionCandidate::Person(person) if person.source == PersonSource::Member)
     );
-    assert!(!by_alias[0].is_not_in_chat());
-    assert!(by_alias[1].is_not_in_chat());
 
-    // Member with no mail address still matches by query because they belong to the chat,
-    // while an outsider without mail is still filtered out.
+    // A member without a mail address still matches by query because they belong to the chat.
     let outsider_without_mail: User = serde_json::from_value(json!({
         "id": "user-outsider-nomail",
         "displayName": "An Outsider",
@@ -1707,7 +1945,7 @@ async fn chat_members_are_found_by_directory_id_and_alias_without_not_in_chat_ma
     assert_eq!(candidate_names(&by_name), ["林偉", "Everyone"]);
 }
 #[tokio::test]
-async fn chat_member_found_by_alias_comes_before_an_outsider_and_everyone() {
+async fn chat_member_found_by_alias_comes_before_everyone() {
     let fake = Arc::new(Fake::default());
     let member: User = serde_json::from_value(json!({
         "id": "user-every-member",
@@ -1756,11 +1994,8 @@ async fn chat_member_found_by_alias_comes_before_an_outsider_and_everyone() {
         found.as_slice(),
         [
             MentionCandidate::Person(member),
-            MentionCandidate::Person(outsider),
             MentionCandidate::Everyone { .. },
-        ] if member.user_id == "user-every-member"
-            && member.source == PersonSource::Member
-            && outsider.source == PersonSource::NotInChat
+        ] if member.user_id == "user-every-member" && member.source == PersonSource::Member
     ));
 }
 fn confirm_team_thread(engine: &SyncEngine<Handle>) {
@@ -2534,6 +2769,50 @@ async fn schedule_message_writes_files_to_draft_properties_and_preserves_on_upda
     assert_eq!(updated.properties["files"], draft.properties["files"]);
 }
 
+/// A post scheduled in Teams has more than this app can schedule.
+#[tokio::test]
+async fn an_edit_of_a_scheduled_post_keeps_its_subject_headline_importance_and_previews() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    let links = json!([
+        {"itemid": "0", "url": "https://example.com/plan?a=1&b=2", "title": "Plan"},
+        {"itemid": "https://example.com/old", "title": "Old"},
+    ]);
+    let quoted = json!([{"messageId": "m0001"}]).to_string();
+    let mentioned = json!([{"itemid": "0", "mri": "8:orgid:ada", "mentionType": "person"}]);
+    let draft = teams_core::ScheduledDraft {
+        id: "d1".to_owned(),
+        client_message_id: "c1".to_owned(),
+        inner_thread_id: CHANNEL.to_owned(),
+        send_at: base(),
+        html: "<p>old text</p>".to_owned(),
+        properties: json!({
+            "subject": "Release 43",
+            "title": "Code freeze",
+            "importance": "high",
+            "links": links.to_string(),
+            "mentions": mentioned.to_string(),
+            "qtdMsgs": quoted,
+        }),
+        delivery_state: None,
+    };
+
+    let html = r#"<p><a href="https://example.com/plan?a=1&amp;b=2">plan</a></p>"#;
+    let updated = engine.update_scheduled(&draft, html, &[]).await.unwrap();
+
+    let sent = fake.scheduled.lock().unwrap().last().unwrap().2.clone();
+    assert_eq!(sent, updated.properties);
+    assert_eq!(sent["subject"], "Release 43");
+    assert_eq!(sent["title"], "Code freeze");
+    assert_eq!(sent["importance"], "high");
+    let previews: serde_json::Value =
+        serde_json::from_str(sent["links"].as_str().unwrap()).unwrap();
+    assert_eq!(previews, json!([links[0]]), "only for links still there");
+    // What the edit took out of the text stays out.
+    assert_eq!(sent["mentions"], "[]");
+    assert_eq!(sent["qtdMsgs"], "[]");
+}
+
 #[tokio::test]
 async fn pictures_of_a_scheduled_message_are_uploaded_and_survive_an_edit_and_send_now() {
     let fake = Arc::new(Fake::default());
@@ -2656,6 +2935,341 @@ async fn post_follow_writes_as_the_signed_in_user() {
         }),
         "a thread the lists never told of keeps the change made here"
     );
+}
+fn thread_state(
+    root: &str,
+    seen: Option<i64>,
+    unread_after: Option<i64>,
+) -> store::ThreadStateRecord {
+    store::ThreadStateRecord {
+        root_id: root.into(),
+        follow: Some(2),
+        seen_reply_id: seen,
+        unread_after,
+    }
+}
+
+fn thread_calls(fake: &Fake) -> Vec<String> {
+    fake.calls()
+        .into_iter()
+        .filter(|call| call.starts_with("thread read ") || call.starts_with("rclch "))
+        .collect()
+}
+
+#[tokio::test]
+async fn opening_a_thread_writes_what_teams_web_writes_and_stores_it() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    let states = [
+        thread_state("1", Some(9), Some(40)),
+        thread_state("2", Some(50), Some(40)),
+        thread_state("3", Some(50), None),
+        thread_state("4", Some(9), None),
+    ];
+    engine
+        .store()
+        .upsert_thread_states(CHANNEL, &states)
+        .unwrap();
+
+    // Marked unread and a newer reply: both in one request, no `rclch`.
+    engine.mark_thread_read(CHANNEL, "1", 50).await.unwrap();
+    assert_eq!(
+        thread_calls(&fake),
+        [format!("thread read {CHANNEL} 1 ch 50 chb 0")]
+    );
+    let kept = engine.store().thread_state(CHANNEL, "1").unwrap().unwrap();
+    assert_eq!(
+        (kept.seen_reply_id, kept.unread_after, kept.follow),
+        (Some(50), None, Some(2))
+    );
+
+    // Marked unread and nothing newer: `{chb: 0}` alone.
+    engine.mark_thread_read(CHANNEL, "2", 50).await.unwrap();
+    assert_eq!(thread_calls(&fake).len(), 2);
+    assert_eq!(
+        thread_calls(&fake)[1],
+        format!("thread read {CHANNEL} 2 chb 0")
+    );
+    assert_eq!(
+        engine
+            .store()
+            .thread_state(CHANNEL, "2")
+            .unwrap()
+            .unwrap()
+            .unread_after,
+        None
+    );
+
+    // Read already: Teams web sends nothing.
+    engine.mark_thread_read(CHANNEL, "3", 50).await.unwrap();
+    assert_eq!(thread_calls(&fake).len(), 2);
+
+    // A newer reply and no mark: the marker moves to it.
+    engine.mark_thread_read(CHANNEL, "4", 60).await.unwrap();
+    assert_eq!(thread_calls(&fake).len(), 3);
+    assert_eq!(
+        thread_calls(&fake)[2],
+        format!("thread read {CHANNEL} 4 ch 60")
+    );
+    assert_eq!(
+        engine
+            .store()
+            .thread_state(CHANNEL, "4")
+            .unwrap()
+            .unwrap()
+            .seen_reply_id,
+        Some(60)
+    );
+}
+
+#[tokio::test]
+async fn a_read_that_comes_while_one_is_being_written_is_repeated_for_the_newer_reply() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    engine
+        .store()
+        .upsert_thread_states(CHANNEL, &[thread_state("1", Some(9), Some(40))])
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.thread_read_gate.lock().unwrap() = Some(gate.clone());
+
+    let first = engine.mark_thread_read(CHANNEL, "1", 50);
+    let second = async {
+        engine.mark_thread_read(CHANNEL, "1", 70).await.unwrap();
+        gate.notify_one();
+    };
+    let (first, ()) = tokio::join!(first, second);
+    first.unwrap();
+
+    let stored = engine.store().thread_state(CHANNEL, "1").unwrap().unwrap();
+    assert_eq!(
+        (stored.seen_reply_id, stored.unread_after),
+        (Some(70), None)
+    );
+}
+
+#[tokio::test]
+async fn a_failed_thread_read_write_stores_nothing_and_the_next_open_tries_again() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    engine
+        .store()
+        .upsert_thread_states(CHANNEL, &[thread_state("1", Some(9), Some(40))])
+        .unwrap();
+    *fake.next_thread_read_error.lock().unwrap() = Some(Error::Unsupported("refused"));
+    assert!(engine.mark_thread_read(CHANNEL, "1", 50).await.is_err());
+    let stored = engine.store().thread_state(CHANNEL, "1").unwrap().unwrap();
+    assert_eq!(
+        (stored.seen_reply_id, stored.unread_after),
+        (Some(9), Some(40))
+    );
+
+    engine.mark_thread_read(CHANNEL, "1", 50).await.unwrap();
+    let stored = engine.store().thread_state(CHANNEL, "1").unwrap().unwrap();
+    assert_eq!(
+        (stored.seen_reply_id, stored.unread_after),
+        (Some(50), None)
+    );
+}
+
+#[tokio::test]
+async fn a_reply_sent_to_a_thread_of_a_channel_moves_its_markers_like_teams_web() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    make_threaded(&engine);
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    *fake.store_probe.lock().unwrap() = Some(engine.store().clone());
+    let stored_before = engine.store().message_count(CHANNEL).unwrap();
+
+    // For the thread and the channel: through chatsvc, `rclch` ends with the id it was sent with.
+    let shared = MessageExtras {
+        share_in_main: true,
+        ..Default::default()
+    };
+    let sent = engine
+        .send_message_with_extras(CHANNEL, "<p>yes</p>", Some("m0030"), &[], &shared)
+        .await
+        .unwrap();
+    let sent_with = fake.chatsvc_client_ids.lock().unwrap()[0].clone().unwrap();
+    let calls = thread_calls(&fake);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].starts_with(&format!("thread read {CHANNEL} m0030 ch ")));
+    let horizon = calls[1].strip_prefix(&format!("rclch {CHANNEL} ")).unwrap();
+    assert_eq!(horizon.split(';').nth(2), Some(sent_with.as_str()));
+    let stored = engine
+        .store()
+        .thread_state(CHANNEL, "m0030")
+        .unwrap()
+        .unwrap();
+    assert!(stored.seen_reply_id.is_some() && stored.unread_after.is_none());
+    assert_eq!(
+        sent.message_id.parse::<i64>().ok().or(stored.seen_reply_id),
+        stored.seen_reply_id
+    );
+    // The markers went out before the reply was stored, so it is never shown twice.
+    assert_eq!(
+        fake.stored_at_reply_chain_write.lock().unwrap().first(),
+        Some(&stored_before)
+    );
+    // The reply is a post of the channel too: its horizon moves past it, as Teams web does.
+    let channel_horizon = fake
+        .calls()
+        .into_iter()
+        .find(|call| call.starts_with(&format!("read horizon {CHANNEL} ")))
+        .expect("the channel horizon is written");
+    let parts: Vec<&str> = channel_horizon
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .split(';')
+        .collect();
+    assert_eq!(parts[2], sent_with);
+    let reply_at = engine
+        .store()
+        .messages_by_id(CHANNEL, std::slice::from_ref(&sent.message_id))
+        .unwrap()[&sent.message_id]
+        .created_at
+        .timestamp_millis();
+    assert_eq!(parts[0], (reply_at + 1).to_string());
+
+    // A caller's own client message id is the one Teams gets.
+    let own = MessageExtras {
+        share_in_main: true,
+        client_message_id: Some("own-id".into()),
+        ..Default::default()
+    };
+    engine
+        .send_message_with_extras(CHANNEL, "<p>again</p>", Some("m0030"), &[], &own)
+        .await
+        .unwrap();
+    assert!(thread_calls(&fake).last().unwrap().ends_with(";own-id"));
+
+    // For the thread only: through Graph, which has no id for the third part.
+    engine
+        .send_message_with_extras(
+            CHANNEL,
+            "<p>no</p>",
+            Some("m0030"),
+            &[],
+            &MessageExtras::default(),
+        )
+        .await
+        .unwrap();
+    assert!(fake.calls().contains(&"reply to m0030".to_owned()));
+    assert!(thread_calls(&fake).last().unwrap().ends_with(";0"));
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|call| call.starts_with("read horizon "))
+            .count(),
+        2,
+        "the two replies that went to the channel; the Graph one writes none"
+    );
+}
+
+#[tokio::test]
+async fn a_quoted_reply_in_a_threads_channel_moves_the_markers_too() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    make_threaded(&engine);
+    engine.fetch_newer(CHANNEL).await.unwrap();
+
+    // Quoted, for the thread only: `{ch}` and `rclch` with the id it was sent with.
+    engine
+        .reply_in_thread_with_extras(
+            CHANNEL,
+            &["m0030"],
+            Some("m0030"),
+            "hello",
+            &[],
+            &MessageExtras::default(),
+        )
+        .await
+        .unwrap();
+    let calls = thread_calls(&fake);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].starts_with(&format!("thread read {CHANNEL} m0030 ch ")));
+    let sent_with = fake.chatsvc_client_ids.lock().unwrap()[0].clone().unwrap();
+    assert!(calls[1].ends_with(&format!(";{sent_with}")));
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|call| !call.starts_with("read horizon "))
+    );
+
+    // Quoted, for thread and channel: the channel horizon as well.
+    let shared = MessageExtras {
+        share_in_main: true,
+        ..Default::default()
+    };
+    engine
+        .reply_in_thread_with_extras(CHANNEL, &["m0030"], Some("m0030"), "again", &[], &shared)
+        .await
+        .unwrap();
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call.starts_with("read horizon "))
+    );
+}
+
+#[tokio::test]
+async fn a_quoted_reply_in_a_posts_channel_writes_no_thread_marker() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    engine
+        .reply_in_thread_with_extras(
+            CHANNEL,
+            &["m0030"],
+            Some("m0030"),
+            "hello",
+            &[],
+            &MessageExtras::default(),
+        )
+        .await
+        .unwrap();
+    assert!(thread_calls(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_marker_write_after_a_reply_keeps_the_send_successful() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    make_threaded(&engine);
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    *fake.next_thread_read_error.lock().unwrap() = Some(Error::Unsupported("refused"));
+    let sent = engine
+        .send_message_with_extras(
+            CHANNEL,
+            "<p>yes</p>",
+            Some("m0030"),
+            &[],
+            &MessageExtras::default(),
+        )
+        .await;
+    assert!(sent.is_ok(), "{sent:?}");
+    assert!(thread_calls(&fake).is_empty());
+    assert_eq!(engine.store().thread_state(CHANNEL, "m0030").unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_reply_in_a_chat_thread_writes_no_read_marker() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    engine
+        .send_message(CHAT, "yes", Some("1700"))
+        .await
+        .unwrap();
+    let shared = MessageExtras {
+        share_in_main: true,
+        ..Default::default()
+    };
+    engine
+        .send_message_with_extras(CHAT, "<p>yes</p>", Some("1700"), &[], &shared)
+        .await
+        .unwrap();
+    assert!(thread_calls(&fake).is_empty(), "{:?}", fake.calls());
 }
 #[tokio::test]
 async fn pinning_announces_in_chats() {
@@ -2811,6 +3425,16 @@ async fn activity_feed_is_stored_and_marked_read_like_teams() {
         "a fetch from before the DELETE does not bring it back"
     );
 }
+
+#[tokio::test]
+async fn deleting_a_call_names_all_its_messages() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    let messages = ["1".to_owned(), "2".to_owned()];
+    engine.delete_call_log(&messages).await.unwrap();
+    assert_eq!(fake.calls().last().unwrap(), "call deleted 1 2");
+}
+
 async fn stored_feed_unread(fake: &Arc<Fake>, engine: &SyncEngine<Handle>) {
     fake.activity_feed.lock().unwrap().items[0].read_flag = true;
     engine.refresh_sidebar().await.unwrap();

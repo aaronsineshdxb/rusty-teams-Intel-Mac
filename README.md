@@ -127,6 +127,7 @@ After each call, a pseudonymized call report is saved to the app data folder `ca
 
 - Uses your default browser if it is Chromium- or Firefox-based, else the first one installed: Chrome, Chromium, Edge, Brave, Brave Origin, Helium, Vivaldi, Firefox, Zen, LibreWolf, Floorp.
 - Settings > General > Teams session browser picks another one.
+- On macOS, "In the app (WebKit)" there signs in without a browser. This is new: if it does not work for your account, pick a browser. Without a usable browser the app takes it by itself.
 - The browser runs headless with its own profile and only shows a window when Teams asks you to sign in.
 - `--endpoint` connects to a Chrome you started yourself.
 - On macOS, if clicking Chrome in the Dock opens no window after Rusty Teams starts, quit both apps and run `open --env TEAMS_CHROME_FIRST=1 -a "Rusty Teams"`. For that run, Rusty Teams starts Google Chrome hidden before its own headless Chrome if Chrome is closed. This can restore personal tabs. The two profiles stay separate.
@@ -249,6 +250,7 @@ The SQLite cache migrates forward only. A newer build can raise its schema versi
 | `app-desktop` | Tray, badge, toasts, sounds, one running instance |
 | `app-demo` | Sample content of the demo |
 | `app-base` | Languages, formatting, diagnostics, downloads, updater |
+| `agent-source` | What agents read from Teams and change in it, for the MCP server and the `teams` command |
 | `agents` | Local coding-agent CLIs: profiles, actions, running a prompt |
 | `core` | Sync engine, draft model, people ranking, cards |
 | `store` | SQLite cache, migrations, search, image file cache |

@@ -1,3 +1,4 @@
+use app_ui_kit::list_cursor::TabStop as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -6,7 +7,9 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{NEW_CHAT_BUTTON_SIZE, SidebarEvent, SidebarView, filter_button};
+use super::{
+    NEW_CHAT_BUTTON_SIZE, SidebarEvent, SidebarView, filter_button, new_storyline_post_item,
+};
 use crate::active_locale::localized_input;
 use crate::app_state::Selection;
 use crate::channel_filter::{channel_filter_placeholder, channel_unread_pill};
@@ -102,9 +105,11 @@ impl SidebarView {
             .rounded(px(8.))
             .accessibility_label(tr("sidebar.new_items"))
             .tooltip(tr("sidebar.new_items"))
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, _, cx| {
                 let (state, team_id, sidebar) = (state.clone(), team_id.clone(), sidebar.clone());
                 let (join_state, team_state) = (state.clone(), state.clone());
+                let show_storyline = state.read(cx).can_post_storyline();
+                let storyline_state = state.clone();
                 menu.item(
                     PopupMenuItem::new(tr("sidebar.new_message"))
                         .icon(menu_icon(IconName::MessageSquare))
@@ -125,6 +130,9 @@ impl SidebarView {
                             }
                         }),
                 )
+                .when(show_storyline, |menu| {
+                    menu.item(new_storyline_post_item(&storyline_state))
+                })
                 .when(can_create_teams, |menu| {
                     menu.item(
                         PopupMenuItem::new(tr("sidebar.create_team"))
@@ -167,7 +175,8 @@ impl SidebarView {
                         .aria_label(channel_unread_pill())
                         .aria_toggled(Toggled::from(selected))
                         .h(px(PILL_HEIGHT))
-                        .px(px(12.))
+                        .px(px(10.))
+                        .tab_stop_with_ring()
                         .flex()
                         .flex_none()
                         .items_center()
@@ -175,7 +184,9 @@ impl SidebarView {
                         .text_size(theme::text_small())
                         .cursor_pointer()
                         .when(selected, |chip| {
-                            chip.bg(theme::accent()).text_color(theme::on_accent())
+                            chip.bg(theme::accent())
+                                .text_color(theme::on_accent())
+                                .ring_on_accent()
                         })
                         .when(!selected, |chip| {
                             chip.bg(theme::surface_raised())

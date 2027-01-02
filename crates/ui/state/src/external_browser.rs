@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
 
+use app_base::open_link::{is_web_link, open_with_system, openable_url};
 use gpui_kit::App;
 use store::Store;
 
@@ -56,26 +57,26 @@ pub fn open_url(cx: &mut App, store: &Store, url: &str) {
 /// Open `url` using a pre-loaded browser choice — useful when the store is not
 /// available at the call site (e.g. from a global link handler).
 pub fn open_url_for_browser(cx: &mut App, browser: &ExternalBrowser, url: &str) {
-    let Some(url) = app_base::open_link::openable_url(url) else {
-        app_base::open_link::open_url(cx, url);
+    let Some(url) = openable_url(url) else {
+        open_with_system(cx, url);
         return;
     };
-    let url = url.as_str();
     // Only web URLs go to the chosen browser; other schemes (mailto:, tel:,
     // msteams:, ms-word:, etc.) must stay with the system so they open the
     // right native handler.
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        app_base::open_link::open_url(cx, url);
+    if !is_web_link(&url) {
+        open_with_system(cx, &url);
         return;
     }
+    let url = &crate::documents::browser_page(&url);
     match browser {
-        ExternalBrowser::System => app_base::open_link::open_url(cx, url),
+        ExternalBrowser::System => open_with_system(cx, url),
         ExternalBrowser::Program(program) => {
             let known = available_choices()
                 .iter()
                 .any(|choice| choice.id == *program);
             if !known || launch_program(program, url).is_err() {
-                app_base::open_link::open_url(cx, url);
+                open_with_system(cx, url);
             }
         }
     }
@@ -167,11 +168,26 @@ fn first_of_each(
     found
 }
 
+#[cfg(target_os = "linux")]
+fn linux_label(program: &str) -> Option<&'static str> {
+    let listed = LINUX_BROWSERS.iter().find(|(name, _)| *name == program);
+    listed.map(|(_, label)| *label)
+}
+
+/// The name people know a browser program by: "Firefox" for `firefox`.
+pub fn program_label(program: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(label) = linux_label(program) {
+        return label.to_owned();
+    }
+    program.to_owned()
+}
+
 /// The listed name of a browser that was chosen under another one of its names.
 fn listed_name(program: &str) -> String {
     #[cfg(target_os = "linux")]
-    if let Some((_, label)) = LINUX_BROWSERS.iter().find(|(name, _)| *name == program)
-        && let Some(choice) = (available_choices().iter()).find(|choice| choice.label == *label)
+    if let Some(label) = linux_label(program)
+        && let Some(choice) = (available_choices().iter()).find(|choice| choice.label == label)
     {
         return choice.id.clone();
     }

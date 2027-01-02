@@ -2,11 +2,14 @@ use std::time::Instant;
 
 use app_ui_kit::render::elements::emoji_text;
 use app_ui_kit::spoken::{SpokenControl as _, counted, joined, read_text};
+use calling::VideoKey;
+use calling::together::{TOGETHER_BOT_MRI, TOGETHER_PANORAMA};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     popover::Popover,
+    spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
 };
@@ -15,13 +18,16 @@ use gpui_kit::*;
 
 use super::avatar::person_avatar;
 use super::call_organizer::render_focus_stage;
-use super::call_view::{own_tile, person_tile};
+use super::call_view::{own_tile, person_tile, picture_filling};
+use super::rename_self::{edited_mark, spoken_name};
+use super::together_seats::seat_layer;
 use super::widgets::icon;
 use crate::app_state::AppState;
 use crate::call::{
     ActiveCall, CallLayout, CallModel, GRID_PADDING, PAGER_HEIGHT, STRIP_GAP, SpeakerSplit,
     StripSplit, TILE_GAP, Tile, TileSize, beside_content, gallery_page, gallery_page_grid,
-    measured_stage, own_on_top_width, shown_bubbles, speaker_split, strip_split,
+    measured_stage, own_on_top_width, panorama_size, scene_size, shown_bubbles, speaker_split,
+    strip_split,
 };
 use crate::i18n::{tr, tr_with};
 use crate::theme;
@@ -283,10 +289,7 @@ fn overflow_tile(
     size: TileSize,
     hidden: &[&Tile],
 ) -> AnyElement {
-    let people: Vec<(String, String, Option<String>)> = hidden
-        .iter()
-        .map(|tile| (tile.mri.clone(), tile.name.clone(), tile.user_id.clone()))
-        .collect();
+    let people: Vec<Tile> = hidden.iter().copied().cloned().collect();
     let diameter = (size.height * 0.3).clamp(22., 44.);
     let face = v_flex()
         .w(px(size.width))
@@ -325,13 +328,17 @@ fn overflow_tile(
                 .max_h(px(HIDDEN_LIST_HEIGHT))
                 .overflow_y_scroll()
                 .gap(px(2.))
-                .children(people.iter().map(|(mri, name, user_id)| {
+                .children(people.iter().map(|tile| {
+                    let (mri, name) = (&tile.mri, &tile.name);
                     let app_for_click = app.clone();
                     let popover = popover.clone();
                     let pinned_mri = mri.clone();
                     h_flex()
                         .id(SharedString::from(format!("call-hidden-{mri}")))
-                        .button_named(joined([name.clone(), tr("calls.organizer.pin_for_me")]))
+                        .button_named(joined([
+                            spoken_name(name, tile.renamed),
+                            tr("calls.organizer.pin_for_me"),
+                        ]))
                         .flex_none()
                         .w_full()
                         .px(px(8.))
@@ -343,11 +350,12 @@ fn overflow_tile(
                         .hover(|row| row.bg(theme::row_hover()))
                         .child(person_avatar(
                             &app.read(cx).directory,
-                            user_id.as_deref(),
+                            tile.user_id.as_deref(),
                             name,
                             HIDDEN_AVATAR,
                         ))
-                        .child(div().min_w_0().flex_1().truncate().child(name.clone()))
+                        .child(div().min_w_0().truncate().child(name.clone()))
+                        .children(tile.renamed.then(|| edited_mark(theme::text_muted())))
                         .on_press(move |_, window, cx| {
                             app_for_click
                                 .update(cx, |state, cx| state.toggle_call_pin(&pinned_mri, cx));
@@ -371,7 +379,7 @@ fn own_slot(model: &CallModel, shown: &[&Tile]) -> usize {
     }
 }
 
-fn rows_of(cells: Vec<AnyElement>, columns: usize) -> Vec<Div> {
+fn rows_of(cells: Vec<AnyElement>, columns: usize, gap: f32) -> Vec<Div> {
     let mut rows = Vec::new();
     let mut remaining = cells.into_iter();
     loop {
@@ -379,7 +387,7 @@ fn rows_of(cells: Vec<AnyElement>, columns: usize) -> Vec<Div> {
         if row.is_empty() {
             return rows;
         }
-        rows.push(h_flex().gap(px(TILE_GAP)).justify_center().children(row));
+        rows.push(h_flex().gap(px(gap)).justify_center().children(row));
     }
 }
 
@@ -507,7 +515,7 @@ fn gallery_body(
         .items_center()
         .justify_center()
         .gap(px(TILE_GAP))
-        .children(rows_of(tiles, grid.columns))
+        .children(rows_of(tiles, grid.columns, TILE_GAP))
         .when(paged, |body| {
             body.child(gallery_pager(app, page.page, page.pages))
         })
@@ -586,9 +594,13 @@ fn people_strip(
     state: &AppState,
     model: &CallModel,
     now: Instant,
-    stage: (f32, f32),
+    split: StripSplit<'_>,
 ) -> Stateful<Div> {
-    let StripSplit { others, plan } = strip_split(model, stage);
+    let StripSplit {
+        others,
+        plan,
+        side_columns,
+    } = split;
     let size = TileSize::sixteen_by_nine(plan.tile_width);
     let shown = &others[..plan.overflow.shown];
     let mut cells: Vec<AnyElement> = shown
@@ -619,14 +631,18 @@ fn people_strip(
             &others[plan.overflow.shown..],
         ));
     }
-    h_flex()
+    let strip = match side_columns {
+        Some(columns) => v_flex()
+            .h_full()
+            .children(rows_of(cells, columns, STRIP_GAP)),
+        None => h_flex().w_full().children(cells),
+    };
+    strip
         .id("call-strip")
         .debug_selector(|| "shell/islands/main/call-stage/share-strip".into())
         .flex_none()
-        .w_full()
         .justify_center()
         .gap(px(STRIP_GAP))
-        .children(cells)
 }
 
 fn share_body(
@@ -638,16 +654,23 @@ fn share_body(
     layout: CallLayout,
     stage: (f32, f32),
 ) -> AnyElement {
-    v_flex()
-        .id("call-share-body")
+    let split = (layout != CallLayout::Content).then(|| strip_split(model, stage));
+    let beside = (split.as_ref()).is_some_and(|split| split.side_columns.is_some());
+    let strip = split.map(|split| people_strip(app, state, model, now, split));
+    let body = if beside {
+        h_flex()
+            .child(h_flex().flex_1().min_w_0().h_full().child(share))
+            .children(strip)
+    } else {
+        v_flex()
+            .children(strip)
+            .child(h_flex().flex_1().min_h_0().w_full().child(share))
+    };
+    body.id("call-share-body")
         .absolute()
         .inset_0()
         .p(px(GRID_PADDING))
         .gap(px(STRIP_GAP))
-        .when(layout != CallLayout::Content, |column| {
-            column.child(people_strip(app, state, model, now, stage))
-        })
-        .child(h_flex().flex_1().min_h_0().w_full().child(share))
         .into_any_element()
 }
 
@@ -690,6 +713,86 @@ fn content_aside_body(
         .into_any_element()
 }
 
+fn together_picture(
+    state: &AppState,
+    call: &ActiveCall,
+    now: Instant,
+    size: (f32, f32),
+    wide: bool,
+) -> AnyElement {
+    let sender = if wide {
+        TOGETHER_PANORAMA
+    } else {
+        TOGETHER_BOT_MRI
+    };
+    let key = VideoKey::Person(sender.to_owned());
+    let seats = &call.model.together.seats;
+    let seats = if wide { &seats.panorama } else { &seats.scene };
+    let picture = match call.pictures.live(&key, now) {
+        Some(image) => picture_filling(image)
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => Spinner::new().into_any_element(),
+    };
+    let seated = call.pictures.live(&key, now).is_some();
+    h_flex()
+        .id("call-together")
+        .debug_selector(|| "call-together".into())
+        .group_named(tr("calls.together.title"))
+        .relative()
+        .flex_none()
+        .w(px(size.0))
+        .h(px(size.1))
+        .items_center()
+        .justify_center()
+        .child(picture)
+        .when(seated, |scene| {
+            scene.child(seat_layer(state, &call.model, seats, size, wide, now))
+        })
+        .into_any_element()
+}
+
+fn together_body(
+    state: &AppState,
+    call: &ActiveCall,
+    now: Instant,
+    place: (f32, f32),
+) -> AnyElement {
+    h_flex()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_center()
+        .child(together_picture(state, call, now, scene_size(place), false))
+        .into_any_element()
+}
+
+/// The shared content below the wide picture of the scene.
+fn share_with_panorama(
+    state: &AppState,
+    call: &ActiveCall,
+    now: Instant,
+    share: AnyElement,
+    stage: (f32, f32),
+) -> AnyElement {
+    v_flex()
+        .id("call-share-body")
+        .absolute()
+        .inset_0()
+        .p(px(GRID_PADDING))
+        .gap(px(STRIP_GAP))
+        .items_center()
+        .child(together_picture(
+            state,
+            call,
+            now,
+            panorama_size(stage),
+            true,
+        ))
+        .child(h_flex().flex_1().min_h_0().w_full().child(share))
+        .into_any_element()
+}
+
 pub(super) fn stage_region(
     app: &Entity<AppState>,
     state: &AppState,
@@ -720,13 +823,19 @@ pub(super) fn stage_region(
     } else {
         OVERLAY_INSET
     };
-    let shows_people = hold.is_none() && !(share_stage.is_some() && layout == CallLayout::Content);
+    let shows_people = hold.is_none()
+        && layout != CallLayout::Together
+        && !(share_stage.is_some() && layout == CallLayout::Content);
     let body = match (hold, share_stage) {
         (Some(hold), _) => v_flex().absolute().inset_0().child(hold).into_any_element(),
+        (None, Some(share)) if !aside && layout == CallLayout::Together => {
+            share_with_panorama(state, call, now, share, stage)
+        }
         (None, Some(share)) if !aside => share_body(app, state, model, now, share, layout, stage),
         (None, share) => {
             let people = match layout {
                 CallLayout::Speaker => speaker_body(app, state, model, now, people_stage),
+                CallLayout::Together => together_body(state, call, now, people_stage),
                 _ => gallery_body(app, state, model, now, people_stage),
             };
             match share {

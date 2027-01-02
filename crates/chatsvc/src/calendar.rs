@@ -35,7 +35,7 @@ pub use schedule::{
     series_move_body, split_event_body,
 };
 
-const QUERY_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
+pub(crate) const QUERY_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 const NAIVE_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -69,6 +69,8 @@ pub enum CalendarSource {
     /// Read-only: another calendar of the mailbox (holidays, shared) or a Microsoft 365 group
     /// calendar, read through Graph.
     OutlookOther,
+    /// The calendar of Teams Free. Read-only until the requests that change it are known.
+    Personal,
 }
 
 impl CalendarSource {
@@ -79,12 +81,16 @@ impl CalendarSource {
             CalendarSource::CalDav => "CalDAV",
             CalendarSource::Ics => "ICS",
             CalendarSource::OutlookOther => "Outlook calendars",
+            CalendarSource::Personal => "Teams",
         }
     }
 
     /// Events the app can show but not answer, change or delete.
     pub fn is_read_only(self) -> bool {
-        matches!(self, CalendarSource::Ics | CalendarSource::OutlookOther)
+        matches!(
+            self,
+            CalendarSource::Ics | CalendarSource::OutlookOther | CalendarSource::Personal
+        )
     }
 
     pub fn is_outlook(self) -> bool {
@@ -418,7 +424,13 @@ fn dial_in(entry: &Value) -> Option<DialIn> {
 
 /// Callers build a new `Calendar` per request, so the session keeps the route that worked.
 #[derive(Default)]
-struct RouteChoice(AtomicBool);
+struct RouteChoice {
+    classic: AtomicBool,
+    /// The mailbox settings are read once per session, before the first calendar request.
+    settings_read: AtomicBool,
+    /// The mailbox answered 204 to the settings: it is not in Exchange Online.
+    no_settings: AtomicBool,
+}
 
 pub struct Calendar<T: CardTransport = SessionCardTransport> {
     transport: T,
@@ -441,7 +453,12 @@ impl<T: CardTransport> Calendar<T> {
     pub fn with_transport(transport: T, mt_region: &str) -> Self {
         Calendar {
             transport,
-            prefer_classic: Arc::default(),
+            // A transport of a test answers what the test scripts: it has no settings to read.
+            prefer_classic: Arc::new(RouteChoice {
+                classic: AtomicBool::new(false),
+                settings_read: AtomicBool::new(true),
+                no_settings: AtomicBool::new(false),
+            }),
             url: format!(
                 "https://teams.cloud.microsoft/api/mt/{mt_region}/v2.1/me/calendars/calendarView"
             ),
@@ -473,11 +490,7 @@ impl<T: CardTransport> Calendar<T> {
                 answer.body,
             )));
         }
-        // Without a list, the events are unknown and not gone.
-        if event_list(&answer.body).is_none() {
-            return Err(Error::UnexpectedAnswer(format!("{route}: no event list")));
-        }
-        Ok(parse_calendar_events(&answer.body))
+        events_of(&answer.body, &route)
     }
 
     pub async fn view_response(
@@ -497,7 +510,13 @@ impl<T: CardTransport> Calendar<T> {
         )
     }
 
+    /// The mailbox is not in Exchange Online: its settings answer 204, or the calendar view answers
+    /// with the refusal of the mail server behind Teams.
     pub(crate) async fn mailbox_is_refused(&self) -> bool {
+        self.read_mailbox_settings().await;
+        if self.prefer_classic.no_settings.load(Ordering::Relaxed) {
+            return true;
+        }
         let start = Utc::now();
         let url = self.view_url(start, start + chrono::Duration::days(1));
         self.transport
@@ -506,11 +525,42 @@ impl<T: CardTransport> Calendar<T> {
             .is_ok_and(|answer| answer.is_mailbox_refusal())
     }
 
+    /// Teams web reads the mailbox settings before it asks for the calendar. A mailbox on an own
+    /// Exchange server answers 204 without settings, and Teams web then takes its calendar from the
+    /// classic route: the v2.1 route answers 500 for such a mailbox. A success or a refusal of the
+    /// route (403, 404) keeps v2.1 first for the session, and the fallbacks of `fetch_view` stay as
+    /// they were. A failure of the moment (no answer, 401, 429, 5xx) is asked again with the next
+    /// request: the mailbox could be one without settings.
+    async fn read_mailbox_settings(&self) {
+        if self.prefer_classic.settings_read.load(Ordering::Relaxed) {
+            return;
+        }
+        let url = format!(
+            "https://teams.cloud.microsoft/api/mt/{}/beta/users/mailboxSettings",
+            self.mt_region
+        );
+        let Ok(answer) = self.transport.send(Request::get(url), spaces_scope()).await else {
+            return;
+        };
+        if answer.is_success() || matches!(answer.status, 403 | 404) {
+            self.prefer_classic
+                .settings_read
+                .store(true, Ordering::Relaxed);
+        }
+        if answer.status == 204 {
+            self.prefer_classic
+                .no_settings
+                .store(true, Ordering::Relaxed);
+            self.prefer_classic.classic.store(true, Ordering::Relaxed);
+        }
+    }
+
     async fn fetch_view(
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<(ApiResponse, String)> {
+        self.read_mailbox_settings().await;
         let url = self.view_url(start, end);
         let classic = format!(
             "https://teams.cloud.microsoft/api/mt/{}/beta/me/calendarEvents?StartDate={}&EndDate={}",
@@ -518,7 +568,7 @@ impl<T: CardTransport> Calendar<T> {
             start.format(QUERY_TIME_FORMAT),
             end.format(QUERY_TIME_FORMAT),
         );
-        let prefer_classic = self.prefer_classic.0.load(Ordering::Relaxed);
+        let prefer_classic = self.prefer_classic.classic.load(Ordering::Relaxed);
         let (first, fallback) = if prefer_classic {
             (classic, url)
         } else {
@@ -538,7 +588,7 @@ impl<T: CardTransport> Calendar<T> {
         {
             Ok(reply) if reply.is_success() => {
                 self.prefer_classic
-                    .0
+                    .classic
                     .store(!prefer_classic, Ordering::Relaxed);
                 Ok((reply, fallback))
             }
@@ -586,6 +636,14 @@ pub fn meet_now_join_url(body: &Value) -> Option<String> {
         .or_else(|| value.get("meetingUrl"))
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+/// Without a list, the events are unknown and not gone.
+pub(crate) fn events_of(body: &Value, route: &str) -> Result<Vec<CalendarEvent>> {
+    match event_list(body) {
+        Some(_) => Ok(parse_calendar_events(body)),
+        None => Err(Error::UnexpectedAnswer(format!("{route}: no event list"))),
+    }
 }
 
 fn event_list(body: &Value) -> Option<&Vec<Value>> {
@@ -1856,6 +1914,104 @@ mod tests {
             .map(|(req, _)| req.url.contains("/beta/me/calendarEvents?"))
             .collect();
         assert_eq!(classic, [false, true, true]);
+    }
+
+    fn reading_settings(statuses: Vec<u16>) -> Calendar<Canned> {
+        let calendar = Calendar::with_transport(
+            Canned {
+                statuses,
+                body: fixture(),
+                sent: Mutex::new(Vec::new()),
+            },
+            "emea",
+        );
+        calendar
+            .prefer_classic
+            .settings_read
+            .store(false, Ordering::Relaxed);
+        calendar
+    }
+
+    fn sent_urls(calendar: &Calendar<Canned>) -> Vec<String> {
+        let sent = calendar.transport.sent.lock().unwrap();
+        sent.iter().map(|(req, _)| req.url.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_without_settings_takes_the_classic_route_first() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 12, 0, 0, 0).unwrap();
+        // The settings come once; the 500 that v2.1 gives for such a mailbox is never asked.
+        let calendar = reading_settings(vec![204, 200, 200]);
+        for _ in 0..2 {
+            let reply = calendar
+                .view_response(start, start + Duration::days(7))
+                .await
+                .unwrap();
+            assert_eq!(reply.status, 200);
+        }
+        let urls = sent_urls(&calendar);
+        assert_eq!(urls.len(), 3);
+        assert_eq!(
+            urls[0],
+            "https://teams.cloud.microsoft/api/mt/emea/beta/users/mailboxSettings"
+        );
+        assert!(urls[1].contains("/beta/me/calendarEvents?"));
+        assert!(urls[2].contains("/beta/me/calendarEvents?"));
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_with_settings_keeps_the_v21_route_first() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 12, 0, 0, 0).unwrap();
+        for settings in [200, 403, 404] {
+            let calendar = reading_settings(vec![settings, 200, 200]);
+            for _ in 0..2 {
+                calendar
+                    .view_response(start, start + Duration::days(7))
+                    .await
+                    .unwrap();
+            }
+            let urls = sent_urls(&calendar);
+            assert_eq!(urls.len(), 3, "settings answer {settings}");
+            assert!(urls[0].ends_with("/beta/users/mailboxSettings"));
+            assert!(urls[1..].iter().all(|url| url.contains("/v2.1/")));
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_that_failed_for_the_moment_are_read_again() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 12, 0, 0, 0).unwrap();
+        for failed in [401, 429, 500, 503] {
+            // The first request goes to v2.1, as the settings are unknown; the next one reads
+            // them again, and the 204 sends the calendar to the classic route.
+            let calendar = reading_settings(vec![failed, 200, 204, 200]);
+            for _ in 0..2 {
+                let reply = calendar
+                    .view_response(start, start + Duration::days(7))
+                    .await
+                    .unwrap();
+                assert_eq!(reply.status, 200);
+            }
+            let urls = sent_urls(&calendar);
+            assert_eq!(urls.len(), 4, "settings answer {failed}");
+            assert!(urls[0].ends_with("/beta/users/mailboxSettings"));
+            assert!(urls[1].contains("/v2.1/"));
+            assert!(urls[2].ends_with("/beta/users/mailboxSettings"));
+            assert!(urls[3].contains("/beta/me/calendarEvents?"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_classic_route_of_a_mailbox_without_settings_still_falls_back() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 12, 0, 0, 0).unwrap();
+        let calendar = reading_settings(vec![204, 404, 200]);
+        let reply = calendar
+            .view_response(start, start + Duration::days(7))
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        let urls = sent_urls(&calendar);
+        assert!(urls[1].contains("/beta/me/calendarEvents?"));
+        assert!(urls[2].contains("/v2.1/"));
     }
 
     #[tokio::test]

@@ -22,9 +22,11 @@ use super::call_view::{MUTE_BADGE_INSET, MUTE_BADGE_SIZE, chat_words};
 use super::camera_menu::{CameraMenu, MENU_WIDTH, background_items};
 use super::confirm_meeting_action::{MeetingAction, confirm_meeting_action};
 use super::hand_badge::{RaisedHand, hand_badge, hand_outline};
+use super::interpretation::open_interpretation_dialog;
+use super::rename_self::{edited_mark, own_name, rename_item, spoken_name};
 use super::widgets::{Corner, corner_badge, count_badge, icon};
 use crate::app_state::AppState;
-use crate::call::{CAPTION_SHOWN, CallModel, CaptionPosition, Focus, contain_size};
+use crate::call::{CallModel, CaptionPosition, Focus, contain_size};
 use crate::data::Directory;
 use crate::i18n::{tr, tr_with};
 use crate::notice::truncated;
@@ -158,9 +160,25 @@ pub fn lobby_banner(
             (tile.mri.clone(), name)
         })
         .collect();
-    if guests.is_empty() {
+    if model.lobby_mute.is_shown() {
+        let undo_app = app.clone();
+        return Some(
+            call_banner("call-lobby-muted", theme::surface_raised(), theme::text())
+                .child(banner_text(tr("calls.organizer.lobby_muted")))
+                .child(
+                    Button::new("call-lobby-undo")
+                        .label(tr("state.label.undo"))
+                        .on_click(move |_, _, cx| {
+                            undo_app.update(cx, |state, cx| state.mute_call_lobby(false, cx))
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
+    if guests.is_empty() || model.lobby_mute.is_muted() {
         return None;
     }
+    let mute_app = app.clone();
     let list_app = app.clone();
     let open_app = app.clone();
     let admit_app = app.clone();
@@ -205,6 +223,13 @@ pub fn lobby_banner(
                         .on_press(move |_, window, cx| {
                             confirm_meeting_action(&admit_app, MeetingAction::AdmitAll, window, cx)
                         }),
+                    )
+                    .child(
+                        pill("call-lobby-mute", tr("calls.organizer.lobby_mute"), false).on_press(
+                            move |_, _, cx| {
+                                mute_app.update(cx, |state, cx| state.mute_call_lobby(true, cx))
+                            },
+                        ),
                     ),
             )
             .into_any_element(),
@@ -247,9 +272,13 @@ fn confirm_remove(
     });
 }
 
-fn own_tile_items(popup: PopupMenu, app: &Entity<AppState>) -> PopupMenu {
+fn own_tile_items(popup: PopupMenu, app: &Entity<AppState>, model: &CallModel) -> PopupMenu {
     let hide_app = app.clone();
-    popup.min_w(px(MENU_WIDTH)).item(
+    let mut popup = popup.min_w(px(MENU_WIDTH));
+    if model.can_rename_self() {
+        popup = popup.item(rename_item(app));
+    }
+    popup.item(
         PopupMenuItem::new(tr("calls.organizer.hide_for_me"))
             .icon(IconName::EyeOff)
             .on_click(move |_, _, cx| {
@@ -267,7 +296,7 @@ pub fn tile_menu(
     own: bool,
 ) -> PopupMenu {
     if own {
-        return own_tile_items(popup, app);
+        return own_tile_items(popup, app, model);
     }
     let pinned = model.is_pinned(mri);
     let spotlighted = model.is_spotlighted(mri);
@@ -600,10 +629,38 @@ fn more_menu(
     let popup = match model.kind {
         crate::call::CallKind::Meeting => meeting_items(popup, window, cx, app, model),
         crate::call::CallKind::Direct => one_to_one_items(popup, window, cx, app, model),
-        _ => record_items(popup, window, cx, app, model),
+        _ => {
+            let popup = record_items(popup, window, cx, app, model);
+            call_caption_items(popup, app, model)
+        }
     };
     let popup = merge_item(popup, app, cx);
     incoming_video_item(popup, app, model)
+}
+
+fn captions_item(popup: PopupMenu, app: &Entity<AppState>, model: &CallModel) -> PopupMenu {
+    let captions_on = model.captions_on();
+    if !captions_on && !model.captions_allowed() {
+        return popup;
+    }
+    let app = app.clone();
+    popup.item(
+        PopupMenuItem::new(if captions_on {
+            tr("calls.organizer.captions_off")
+        } else {
+            tr("calls.organizer.captions_on")
+        })
+        .icon(if captions_on {
+            IconName::CaptionsOff
+        } else {
+            IconName::Captions
+        })
+        .on_click(move |_, _, cx| app.update(cx, |state, cx| state.toggle_call_captions(cx))),
+    )
+}
+
+fn call_caption_items(popup: PopupMenu, app: &Entity<AppState>, model: &CallModel) -> PopupMenu {
+    transcript_and_settings_items(captions_item(popup, app, model), app, model)
 }
 
 fn merge_item(popup: PopupMenu, app: &Entity<AppState>, cx: &App) -> PopupMenu {
@@ -660,6 +717,7 @@ fn one_to_one_items(
         .on_click(move |_, _, cx| hold_app.update(cx, |state, cx| state.toggle_call_hold(cx))),
     );
     popup = record_items(popup, window, cx, app, model);
+    popup = call_caption_items(popup, app, model);
     let can_transfer = model.can_transfer();
     popup.item(
         PopupMenuItem::new(tr("calls.organizer.transfer_menu"))
@@ -676,9 +734,7 @@ fn meeting_items(
     app: &Entity<AppState>,
     model: &CallModel,
 ) -> PopupMenu {
-    let (mute_app, captions_app, board_app, info_app) =
-        (app.clone(), app.clone(), app.clone(), app.clone());
-    let captions_on = model.captions_on();
+    let (mute_app, board_app, info_app) = (app.clone(), app.clone(), app.clone());
     popup = popup.item(
         PopupMenuItem::new(tr("calls.meeting_info.menu"))
             .icon(IconName::Info)
@@ -696,7 +752,7 @@ fn meeting_items(
         );
     }
     popup = record_items(popup, window, cx, app, model);
-    if model.can_open_whiteboard() {
+    if model.can_open_whiteboard() && !app.read(cx).can_share_board() {
         popup = popup.item(
             PopupMenuItem::new(tr("calls.organizer.whiteboard"))
                 .icon(IconName::Frame)
@@ -715,22 +771,33 @@ fn meeting_items(
                 }),
         );
     }
+    if model.interpretation.is_offered() {
+        let listen_app = app.clone();
+        popup = popup.item(
+            PopupMenuItem::new(tr("calls.interpretation.title"))
+                .icon(IconName::Languages)
+                .on_click(move |_, window, cx| open_interpretation_dialog(&listen_app, window, cx)),
+        );
+    }
+    let popup = captions_item(popup, app, model);
+    let muted = app.read(cx).call_notifications_muted();
+    let notifications_app = app.clone();
     let popup = popup.item(
-        PopupMenuItem::new(if captions_on {
-            tr("calls.organizer.captions_off")
+        PopupMenuItem::new(if muted {
+            tr("calls.organizer.allow_notifications")
         } else {
-            tr("calls.organizer.captions_on")
+            tr("calls.organizer.mute_notifications")
         })
-        .icon(if captions_on {
-            IconName::CaptionsOff
+        .icon(if muted {
+            IconName::Bell
         } else {
-            IconName::Captions
+            IconName::BellOff
         })
         .on_click(move |_, _, cx| {
-            captions_app.update(cx, |state, cx| state.toggle_call_captions(cx))
+            notifications_app.update(cx, |state, cx| state.toggle_call_notifications(cx))
         }),
     );
-    transcript_and_settings_items(popup, app)
+    transcript_and_settings_items(popup, app, model)
 }
 
 pub fn camera_menu_button(
@@ -797,42 +864,59 @@ fn camera_menu(
     )
 }
 
-pub fn captions_overlay(model: &CallModel, now: Instant) -> Option<AnyElement> {
+pub fn captions_overlay(
+    model: &CallModel,
+    filter_profanity: bool,
+    now: Instant,
+) -> Option<AnyElement> {
     let lines = model.visible_captions(now);
     if lines.is_empty() {
         return None;
     }
-    let shown = CAPTION_SHOWN.as_secs_f32();
+    let height = model.view.caption_height;
+    let colors = model.view.caption_colors;
+    let (text, background) = (colors.text(), colors.background());
     Some(
         div()
             .id("call-captions")
             .absolute()
             .left_0()
             .right_0()
-            .map(|overlay| match model.view.caption_position {
-                CaptionPosition::Bottom => overlay.bottom(px(CAPTION_BOTTOM)),
-                CaptionPosition::Top => overlay.top(px(CAPTION_TOP)),
-            })
+            .top(px(CAPTION_TOP))
+            .bottom(px(CAPTION_BOTTOM))
             .flex()
+            .map(|overlay| match model.view.caption_position {
+                CaptionPosition::Bottom => overlay.items_end(),
+                CaptionPosition::Top => overlay.items_start(),
+            })
             .justify_center()
             .px(px(24.))
             .child(
                 v_flex()
                     .w(px(CAPTION_WIDTH))
                     .max_w_full()
+                    // On a small stage the oldest lines are cut off, not the newest.
+                    .max_h_full()
+                    .overflow_hidden()
+                    .justify_end()
+                    .debug_selector(|| "call-captions-box".into())
                     .gap(px(4.))
                     .px(px(16.))
                     .py(px(8.))
                     .rounded(px(10.))
-                    .bg(hsla(0., 0., 0., CAPTION_BACKGROUND))
-                    .text_color(theme::white())
+                    .bg(Hsla::from(rgb(background.rgb())).opacity(background.box_opacity()))
+                    .text_color(rgb(text.rgb()))
                     .text_size(px(model.view.caption_size.text_size()))
                     .children(lines.into_iter().map(|line| {
                         let age = now.saturating_duration_since(line.at).as_secs_f32();
+                        let shown = line.shown(height).as_secs_f32();
                         let fade = ((shown - age) / CAPTION_FADE_SECONDS).clamp(0., 1.);
+                        let words = line.words(filter_profanity).to_owned();
                         h_flex()
                             .id(("caption", line.row))
-                            .text_reading(joined([line.speaker.clone(), line.text.clone()]))
+                            .debug_selector(|| format!("call-caption-{}", line.row))
+                            .flex_none()
+                            .text_reading(joined([line.speaker.clone(), words.clone()]))
                             .opacity(fade)
                             .gap(px(8.))
                             .items_start()
@@ -842,7 +926,7 @@ pub fn captions_overlay(model: &CallModel, now: Instant) -> Option<AnyElement> {
                                     .font_weight(FontWeight::BOLD)
                                     .child(format!("{}:", line.speaker)),
                             )
-                            .child(div().flex_1().min_w_0().child(line.text.clone()))
+                            .child(div().flex_1().min_w_0().child(words))
                     })),
             )
             .into_any_element(),
@@ -896,9 +980,10 @@ pub fn render_focus_stage(
     let call = state.call.as_ref()?;
     let model = &call.model;
     let me = state.directory.me.as_ref();
-    let (name, user_id, speaking, muted, key, caption, hand) = if focus.own {
+    let (name, renamed, user_id, speaking, muted, key, caption, hand) = if focus.own {
         (
-            tr("common.you"),
+            own_name(model, NAME_LIMIT),
+            model.own_renamed.is_some(),
             me.map(|person| person.user_id.clone()),
             model.local_speaking,
             model.muted,
@@ -910,6 +995,7 @@ pub fn render_focus_stage(
         let tile = model.tiles.iter().find(|tile| tile.mri == focus.mri)?;
         (
             tile.name.clone(),
+            tile.renamed,
             tile.user_id.clone(),
             model.tile_speaking(tile),
             tile.muted,
@@ -921,7 +1007,7 @@ pub fn render_focus_stage(
     let image: Option<Arc<RenderImage>> =
         call.pictures.live(&key, now).filter(|_| caption.is_none());
     let avatar_only = image.is_none();
-    let spoken = tile_words(&name, caption, muted);
+    let spoken = tile_words(&spoken_name(&name, renamed), caption, muted);
     let (picture_size, picture) = match image {
         Some(image) => {
             let pixels = image.size(0);
@@ -1000,6 +1086,9 @@ pub fn render_focus_stage(
                 .text_size(theme::text_label())
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(name.clone())
+                .when(renamed, |plate| {
+                    plate.child(edited_mark(theme::white().opacity(0.7)))
+                })
                 .when(muted, |plate| {
                     plate.child(icon(IconName::MicOff, 14., theme::red()))
                 }),

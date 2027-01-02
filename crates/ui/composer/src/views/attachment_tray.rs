@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use app_ui_kit::spoken::{SpokenControl as _, joined};
+use app_ui_kit::spoken::{SpokenControl as _, joined, read_news, read_text};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -23,6 +23,7 @@ use crate::inline_image::{InlineFormat, image_dimensions, sniff_inline_format};
 pub use crate::outgoing::{InlineImage, OutgoingFile, OutgoingImage};
 use crate::remote_image::{RemoteImage, image_source};
 use crate::theme;
+use crate::views::image_memory::preview as scaled_preview;
 
 pub const MAX_ATTACHMENTS: usize = 10;
 /// Teams on the web sends a GIF over 20 MiB as a file and shrinks a larger pasted picture first.
@@ -268,12 +269,19 @@ pub enum PreviewImage {
         dimensions: Option<(u32, u32)>,
     },
     Remote(RemoteImage),
+    /// A picture of the edited message, from the app's picture cache.
+    Sent {
+        path: PathBuf,
+        dimensions: Option<(u32, u32)>,
+    },
 }
 
 impl PreviewImage {
     fn dimensions(&self) -> Option<(u32, u32)> {
         match self {
-            PreviewImage::Inline { dimensions, .. } => *dimensions,
+            PreviewImage::Inline { dimensions, .. } | PreviewImage::Sent { dimensions, .. } => {
+                *dimensions
+            }
             PreviewImage::Remote(remote) => Some((remote.width, remote.height)),
         }
     }
@@ -694,6 +702,18 @@ impl AttachmentTray {
         })
     }
 
+    /// The attachment id of a file that is ready to go out.
+    pub fn file_id(&self, id: u64) -> Option<String> {
+        let item = self.items.iter().find(|item| item.id == id)?;
+        match &item.kind {
+            ItemKind::File {
+                upload: UploadState::Done(done),
+                ..
+            } => Some(done.reference.attachment_id.clone()),
+            _ => None,
+        }
+    }
+
     /// Returns the uploaded file of the removed item, which was never sent.
     pub fn remove(&mut self, id: u64) -> Option<UploadedFile> {
         self.notice = None;
@@ -899,8 +919,21 @@ pub fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-pub fn discard_uploaded(engine: Option<Arc<crate::backend::Engine>>, files: Vec<UploadedFile>) {
+pub fn discard_uploaded(
+    engine: Option<Arc<crate::backend::Engine>>,
+    personal: Option<session::Session>,
+    files: Vec<UploadedFile>,
+) {
     let Some(engine) = engine else {
+        let Some(session) = personal else {
+            return;
+        };
+        for file in files {
+            let session = session.clone();
+            drop(crate::runtime::spawn(async move {
+                let _ = chatsvc::personal::delete_file(&session, &file.item_id).await;
+            }));
+        }
         return;
     };
     for file in files {
@@ -1320,6 +1353,7 @@ pub fn inline_preview(
             let source = match preview {
                 PreviewImage::Inline { image, .. } => ImageSource::from(image),
                 PreviewImage::Remote(remote) => image_source(&remote.url),
+                PreviewImage::Sent { path, .. } => scaled_preview(path),
             };
             frame.child(
                 img(source)
@@ -1426,6 +1460,11 @@ fn chip<T: 'static>(
     let access = choose_access
         .zip(item.access())
         .and_then(|(choose, (role, _))| access_button(id, role, choose, cx));
+    // The percent of an upload would be said all the time.
+    let subtitle = match state.failed {
+        true => read_news("attachment-problem", state.subtitle),
+        false => read_text("attachment-state", state.subtitle),
+    };
     let subtitle_color = match state.tone {
         Tone::Muted => theme::text_muted(),
         Tone::Danger => theme::red(),
@@ -1454,22 +1493,20 @@ fn chip<T: 'static>(
                 .flex_1()
                 .min_w_0()
                 .child(
-                    div()
+                    read_text("attachment-name", item.name.to_string())
                         .truncate()
                         .text_size(theme::text_small())
-                        .text_color(theme::text())
-                        .child(item.name.clone()),
+                        .text_color(theme::text()),
                 )
                 .child(
                     h_flex()
                         .gap(px(4.))
                         .child(
-                            div()
+                            subtitle
                                 .min_w_0()
                                 .truncate()
                                 .text_size(theme::text_caption())
-                                .text_color(subtitle_color)
-                                .child(state.subtitle),
+                                .text_color(subtitle_color),
                         )
                         .children(access),
                 ),

@@ -1,5 +1,6 @@
 use crate::views::image_memory::bounded;
-use app_ui_kit::spoken::{SpokenControl as _, joined};
+use app_ui_kit::key_stops::passed_by_tab;
+use app_ui_kit::spoken::{SpokenControl as _, joined, read_news};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::date_picker::DatePicker;
@@ -95,10 +96,9 @@ pub fn input_view(
         )
         .when_some(error, |column, error| {
             column.child(
-                div()
+                read_news(SharedString::from(format!("{key}-problem")), error)
                     .text_size(px(ERROR_SIZE))
-                    .text_color(theme::red_soft())
-                    .child(error),
+                    .text_color(theme::red_soft()),
             )
         })
         .into_any_element()
@@ -243,21 +243,20 @@ fn inline_action_view(
         }
     };
     let (scope, action, inputs) = (scope.clone(), inline.action.clone(), inputs.to_vec());
-    div()
+    let is_busy = phase == Some(ActionPhase::Busy);
+    let button = div()
         .id(ElementId::Name(action_key.clone().into()))
         .button_named(joined([
             action_name(&inline.action, ""),
             source_name.unwrap_or_default().to_owned(),
             action_state(&inline.action, &phase, false),
         ]))
-        .aria_disabled(phase == Some(ActionPhase::Busy))
+        .aria_disabled(is_busy)
         .p(px(INLINE_BUTTON_PADDING))
         .rounded(px(FIELD_RADIUS))
         .cursor_pointer()
         .hover(|button| button.bg(theme::row_hover()))
-        .when(phase == Some(ActionPhase::Busy), |button| {
-            button.opacity(INLINE_BUSY_OPACITY)
-        })
+        .when(is_busy, |button| button.opacity(INLINE_BUSY_OPACITY))
         .child(glyph)
         .when_some(source_name, |button, name| button.child(name.to_owned()))
         .on_press(move |_, _, cx| {
@@ -271,8 +270,8 @@ fn inline_action_view(
             cx.global::<AppHandle>().0.clone().update(cx, |state, cx| {
                 state.run_inline_action(&scope, action_key, &action, &inputs, cx)
             });
-        })
-        .into_any_element()
+        });
+    passed_by_tab(button, is_busy).into_any_element()
 }
 
 fn star_pixels(size: RatingSize) -> f32 {

@@ -12,6 +12,8 @@ mod rtl_input_tests;
 #[cfg(test)]
 mod rtl_tests;
 mod selectable;
+mod spoken_blocks;
+mod spoken_links;
 pub(crate) mod syntax;
 
 pub use blocks::{
@@ -24,5 +26,7 @@ pub use elements::{
     measure_table, render_blocks, render_blocks_in_full, render_blocks_with_images,
     render_code_row, render_table, render_table_with_layout, table_preferred_width,
 };
-pub use selectable::paint_inline_image;
+pub use selectable::{SelectableRichText, paint_inline_image};
 pub(crate) use selectable::{paint_inline_frames, round_length};
+pub use spoken_blocks::blocks_words;
+pub use spoken_links::{has_links, hidden_addresses};

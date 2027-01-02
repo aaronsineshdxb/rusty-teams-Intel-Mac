@@ -1,4 +1,4 @@
-use super::stack::{MENTION_DURATION, MESSAGE_DURATION, ToastModel};
+use super::stack::{ToastModel, base_duration};
 use super::text::describe;
 use crate::call::ReminderPhase;
 use crate::call::reminder::MeetingToast;
@@ -108,11 +108,7 @@ pub fn message_payload(
         summary_with_count(text.title, model.count)
     };
     let mention = model.mentions_me;
-    let timeout_ms = if mention {
-        MENTION_DURATION.as_millis() as i32
-    } else {
-        MESSAGE_DURATION.as_millis() as i32
-    };
+    let timeout_ms = base_duration(mention, model.timer.stay).as_millis() as i32;
     let urgency = if model.urgent {
         Urgency::Critical
     } else {
@@ -177,7 +173,13 @@ pub fn one_per_replace_key(toasts: &[ToastModel]) -> Vec<&ToastModel> {
     for toast in toasts {
         let key = message_replace_key(toast);
         match chosen.iter_mut().find(|(chosen_key, _)| *chosen_key == key) {
-            Some((_, kept)) if !kept.takes_new_messages() => *kept = toast,
+            // Another account in the same chat has a card of its own: the newest message shows.
+            Some((_, kept))
+                if !kept.takes_new_messages()
+                    || kept.source != toast.source && kept.message_at <= toast.message_at =>
+            {
+                *kept = toast
+            }
             Some(_) => {}
             None => chosen.push((key, toast)),
         }
@@ -261,7 +263,9 @@ mod tests {
 
     use super::*;
     use crate::notify::rules::{ChatKind, Preview};
-    use crate::notify::stack::{Curve, Fade, ReplyState, ToastTimer};
+    use crate::notify::stack::{
+        Curve, Fade, MENTION_DURATION, MESSAGE_DURATION, ReplyState, ToastTimer,
+    };
 
     fn message_labels() -> MessageLabels {
         MessageLabels {
@@ -303,6 +307,8 @@ mod tests {
             reply: ReplyState::Closed,
             reply_text: String::new(),
             reply_attempt: 0,
+            reply_failures: 0,
+            sent_reactions: Default::default(),
             reply_origin: None,
             answering: None,
             reaction: Default::default(),
@@ -319,6 +325,7 @@ mod tests {
             os_sound: false,
             org: None,
             source: None,
+            watched_by: None,
         }
     }
 
